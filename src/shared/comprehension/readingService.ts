@@ -19,6 +19,8 @@ export interface ReadingDeps {
 export interface ReadingOutcome extends DigestResult {
   /** Taille du modèle du monde après digestion. */
   modelSize: number;
+  /** Nombre de croyances réellement ajoutées pendant cette digestion. */
+  addedClaims: number;
 }
 
 /**
@@ -30,9 +32,10 @@ export async function readPage(
   deps: ReadingDeps,
   embed: EmbedFn,
   text: string,
-  opts: { domain?: string; now: number },
+  opts: { domain?: string; now: number; surfaceThreshold?: number },
 ): Promise<ReadingOutcome> {
   const model = await deps.store.load();
+  const sizeBefore = model.size();
 
   const result = await digestPage(engine, model, embed, text, {
     now: opts.now,
@@ -41,12 +44,15 @@ export async function readPage(
 
   await deps.store.save(model);
 
-  if (result.surface && result.revisions.length > 0) {
-    await deps.journal.append(result.revisions, {
+  const surface = result.surface && result.score >= (opts.surfaceThreshold ?? 0.5);
+  const revisions = surface ? result.revisions : [];
+  if (surface && revisions.length > 0) {
+    await deps.journal.append(revisions, {
       now: opts.now,
       ...(opts.domain ? { domain: opts.domain } : {}),
     });
   }
 
-  return { ...result, modelSize: model.size() };
+  const modelSize = model.size();
+  return { ...result, surface, revisions, modelSize, addedClaims: Math.max(0, modelSize - sizeBefore) };
 }

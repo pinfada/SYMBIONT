@@ -193,11 +193,11 @@ export const MetricsPanel: React.FC = () => {
       description: 'Sites explorés'
     },
     {
-      label: 'Connaissances',
+      label: 'Savoirs assimilés',
       value: sharedState.knowledgeGained,
       icon: '📚',
       color: '#4caf50',
-      description: 'Savoirs acquis'
+      description: 'Croyances ajoutées à la mémoire cognitive'
     },
     {
       label: 'Énergie',

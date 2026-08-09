@@ -83,7 +83,14 @@ export class OffscreenLLMClient {
   async ensure(): Promise<void> {
     const rt = getRuntime();
     if (!rt) throw new Error('Runtime extension indisponible (contexte hors-popup ?).');
-    const res = (await rt.sendMessage({ type: ENSURE_OFFSCREEN_LLM })) as
+    const response = rt.sendMessage({ type: ENSURE_OFFSCREEN_LLM });
+    const res = (await Promise.race([
+      Promise.resolve(response),
+      new Promise<never>((_, reject) => setTimeout(
+        () => reject(new Error('Création du moteur offscreen sans réponse.')),
+        5_000,
+      )),
+    ])) as
       | { ok?: boolean; error?: string }
       | undefined;
     if (res && res.ok === false) throw new Error(res.error || 'Création offscreen refusée.');

@@ -7,6 +7,7 @@ import {
   RenderQuality,
   OrganismPreferences,
 } from '@shared/services/OrganismPreferences';
+import { CognitiveMemoryControls } from './CognitiveMemoryControls';
 
 const c = {
   accent: '#00e0ff',
@@ -121,6 +122,7 @@ export const SettingsPanel: React.FC = () => {
           <li>Onglet <strong style={{ color: c.text }}>Social</strong> : transmettre sa lignée</li>
         </ul>
       </div>
+      <CognitiveMemoryControls />
     </div>
   );
 };

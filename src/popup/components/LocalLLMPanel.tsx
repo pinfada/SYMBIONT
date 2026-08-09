@@ -43,6 +43,9 @@ import {
   type ReadingOutcome,
   type ForagingTarget,
   type AgencyVerdict,
+  NavigationLearningQueue,
+  applyReadingEffects,
+  getCalibratedSurfaceThreshold,
 } from '@shared/comprehension';
 import { organismStateManager } from '@shared/services/OrganismStateManager';
 
@@ -112,11 +115,16 @@ const LocalLLMPanel: React.FC = () => {
   const [foragingTargets, setForagingTargets] = useState<ForagingTarget[]>([]);
   const [foraging, setForaging] = useState(false);
   const [agencyVerdict, setAgencyVerdict] = useState<AgencyVerdict | null>(null);
+  const [learnedPages, setLearnedPages] = useState(0);
+  const [knowledgeSize, setKnowledgeSize] = useState(0);
+  const [detectionAttempt, setDetectionAttempt] = useState(0);
   const dietLogRef = useRef(new DietLog());
   // Modèle du monde persistant + journal de surface (créés une fois).
   // Embedding par défaut = hachage (gratuit) ; le sémantique (2ᵉ modèle) est opt-in.
   const knowledgeRef = useRef(new KnowledgeStore());
   const journalRef = useRef(new SurfaceJournal());
+  const learningQueueRef = useRef(new NavigationLearningQueue());
+  const learningRef = useRef(false);
   const hashingEmbedRef = useRef(hashingEmbedFn(new HashingEmbedder()));
   const embedClientRef = useRef<OffscreenLLMClient | null>(null);
 
@@ -171,16 +179,11 @@ const LocalLLMPanel: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      try {
       await llmPreferences.load();
-      const sup = await detectWebGPU();
+      const saved = llmPreferences.get();
       if (cancelled) return;
-      setPrefs(llmPreferences.get());
-      setSupport(sup);
-
-      if (!sup.available) {
-        setUiState('unsupported');
-        return;
-      }
+      setPrefs(saved);
 
       // Le moteur survit au démontage du panneau (changement d'onglet) : si un
       // modèle est déjà chargé, on revient directement à l'état prêt au lieu de
@@ -196,7 +199,6 @@ const LocalLLMPanel: React.FC = () => {
       // Chrome, le document offscreen survit à la fermeture du popup). On
       // n'interroge que si l'utilisateur a déjà activé le module — inutile de
       // créer un offscreen pour quelqu'un qui n'a jamais opté pour le LLM.
-      const saved = llmPreferences.get();
       if (saved.enabled && saved.downloadConsented) {
         setProgress({ pct: 0, text: 'Reprise de la session…' });
         const resumed = await resumeEngine();
@@ -206,7 +208,20 @@ const LocalLLMPanel: React.FC = () => {
           setUiState('ready');
           return;
         }
+      }
 
+      // Ne sonde le GPU qu'après avoir tenté de reprendre le moteur offscreen :
+      // requestAdapter() peut rester en attente dans un popup MV3 alors que le
+      // modèle déjà chargé est parfaitement utilisable ailleurs.
+      const sup = await detectWebGPU();
+      if (cancelled) return;
+      setSupport(sup);
+      if (!sup.available) {
+        setUiState('unsupported');
+        return;
+      }
+
+      if (saved.enabled && saved.downloadConsented) {
         // Moteur perdu (popup fermé sur Firefox, document offscreen fermé sur
         // Chrome) mais poids déjà téléchargés : réactivation automatique depuis
         // le cache IndexedDB, sans repasser par l'écran de consentement au
@@ -218,6 +233,12 @@ const LocalLLMPanel: React.FC = () => {
       }
 
       setUiState('setup');
+      } catch (error) {
+        if (cancelled) return;
+        logger.warn('LocalLLMPanel: initialisation cognitive interrompue', error as Error);
+        setSupport({ available: false, reason: "L’initialisation cognitive n’a pas répondu. Recharge l’extension ou réessaie." });
+        setUiState('unsupported');
+      }
     })();
     const unsub = llmPreferences.subscribe((p) => setPrefs(p));
     return () => {
@@ -225,7 +246,45 @@ const LocalLLMPanel: React.FC = () => {
       unsub();
       abortRef.current?.abort();
     };
-  }, [activate]);
+  }, [activate, detectionAttempt]);
+
+  // Assimile automatiquement les pages observées pendant que la cognition
+  // était activée. La file est locale et bornée ; une page n'est retirée
+  // qu'après une digestion réussie.
+  useEffect(() => {
+    if (uiState !== 'ready' || learningRef.current) return;
+    const engine = engineRef.current;
+    if (!engine?.isReady()) return;
+    learningRef.current = true;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const existingKnowledgeSize = (await knowledgeRef.current.load()).size();
+        setKnowledgeSize(existingKnowledgeSize);
+        await organismStateManager.syncKnowledge(existingKnowledgeSize);
+        const pending = (await learningQueueRef.current.load()).slice().reverse();
+        for (const page of pending) {
+          if (cancelled) break;
+          const outcome = await readPage(
+            engine,
+            { store: knowledgeRef.current, journal: journalRef.current },
+            currentEmbed(),
+            page.text,
+            { now: page.visitedAt, domain: page.domain, surfaceThreshold: await getCalibratedSurfaceThreshold() },
+          );
+          setKnowledgeSize(outcome.modelSize);
+          await applyReadingEffects(outcome, { now: Date.now(), domain: page.domain, sourceUrl: page.url, sourceTitle: page.title, sourceText: page.text });
+          await learningQueueRef.current.remove(page.url);
+          setLearnedPages((count) => count + 1);
+        }
+      } catch (e) {
+        logger.warn('LocalLLMPanel: apprentissage de navigation interrompu', e as Error);
+      } finally {
+        learningRef.current = false;
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [uiState, currentEmbed]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
@@ -242,11 +301,31 @@ const LocalLLMPanel: React.FC = () => {
     const history: Bubble[] = [...messages, { role: 'user', content: prompt }];
     setMessages([...history, { role: 'assistant', content: '' }]);
 
+    // RAG local : injecte dans le chat les croyances réellement assimilées.
+    // Auparavant la mémoire persistait, mais le modèle ne la voyait jamais.
+    let memoryContext =
+      '\n\nLa mémoire de navigation est encore vide. Dis-le clairement si la question porte sur les pages consultées.';
+    try {
+      const model = await knowledgeRef.current.load();
+      const queryEmbedding = await currentEmbed()(prompt);
+      const memories = model.retrieve(queryEmbedding, 6, 0.08).map(({ claim }) => claim.text);
+      if (memories.length > 0) {
+        memoryContext =
+          `\n\nMémoire issue de la navigation (à distinguer des connaissances générales) :\n- ${memories.join('\n- ')}`;
+      }
+    } catch (e) {
+      logger.warn('LocalLLMPanel: récupération de mémoire échouée', e as Error);
+    }
+
     const chatMessages: ChatMessage[] = [
       {
         role: 'system',
         content:
-          "Tu es le noyau cognitif local d'un organisme numérique SYMBIONT. Réponds de façon concise et utile, en français.",
+          "Tu es le noyau cognitif local de SYMBIONT, une extension de navigateur qui fait évoluer un organisme numérique à partir de la navigation. " +
+          "SYMBIONT observe localement les pages et interactions, assimile des affirmations dans un modèle du monde persistant, puis détecte ce qui complète, déplace ou contredit cette compréhension. " +
+          "Le contenu de navigation reste sur l'appareil. Réponds de façon concise, concrète et utile, en français. " +
+          "Utilise la mémoire fournie quand elle est pertinente, sans inventer de visite ni de fait." +
+          memoryContext,
       },
       ...history.map((b) => ({ role: b.role, content: b.content }) as ChatMessage),
     ];
@@ -275,7 +354,7 @@ const LocalLLMPanel: React.FC = () => {
       setBusy(false);
       abortRef.current = null;
     }
-  }, [draft, messages, busy]);
+  }, [draft, messages, busy, currentEmbed]);
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
@@ -340,9 +419,11 @@ const LocalLLMPanel: React.FC = () => {
         { store: knowledgeRef.current, journal: journalRef.current },
         currentEmbed(),
         page.text,
-        { now: Date.now(), ...(page.domain ? { domain: page.domain } : {}) },
+        { now: Date.now(), ...(page.domain ? { domain: page.domain } : {}), surfaceThreshold: await getCalibratedSurfaceThreshold() },
       );
       setDigest(outcome);
+      setKnowledgeSize(outcome.modelSize);
+      await applyReadingEffects(outcome, { now: Date.now(), ...(page.domain ? { domain: page.domain } : {}), ...(page.url ? { sourceUrl: page.url } : {}), ...(page.title ? { sourceTitle: page.title } : {}), sourceText: page.text });
       // Enregistre le régime récent (pour l'agentivité future).
       void dietLogRef.current.record({ ts: Date.now(), surfaced: outcome.surface, dominantKind: outcome.dominantKind });
     } catch (e) {
@@ -403,6 +484,15 @@ const LocalLLMPanel: React.FC = () => {
           🧠 Le module cognitif local nécessite <strong>WebGPU</strong>, indisponible ici.
         </p>
         <p style={{ color: C.dim, fontSize: 13 }}>{support?.reason}</p>
+        <button
+          style={{ ...s.primaryBtn, marginTop: 12 }}
+          onClick={() => {
+            setUiState('detecting');
+            setDetectionAttempt((attempt) => attempt + 1);
+          }}
+        >
+          Réessayer la détection
+        </button>
         <p style={{ color: C.dim, fontSize: 13, marginTop: 12 }}>
           Aucun souci : l&apos;organisme continue de fonctionner avec son réseau de neurones
           embarqué (NeuralMesh). Le module cognitif est un bonus, pas un prérequis.
@@ -485,6 +575,9 @@ const LocalLLMPanel: React.FC = () => {
   // uiState === 'ready'
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 220px)', minHeight: 320 }}>
+      <div style={{ color: C.dim, fontSize: 11, marginBottom: 8 }} role="status">
+        📚 {knowledgeSize} croyance{knowledgeSize > 1 ? 's' : ''} dans la mémoire · {learnedPages} page{learnedPages > 1 ? 's' : ''} assimilée{learnedPages > 1 ? 's' : ''} cette session
+      </div>
       {/* Analyse de fiabilité de la page active */}
       <button
         style={{ ...s.primaryBtn, marginBottom: 8 }}

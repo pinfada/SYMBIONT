@@ -10,6 +10,8 @@ import { DOMResonanceSensor } from './observers/DOMResonanceSensor';
 import { ScrollTracker } from './observers/ScrollTracker';
 import { AttentionMonitor } from './monitors/AttentionMonitor';
 import { logger } from '@shared/utils/secureLogger';
+import { NavigationLearningQueue } from '@shared/comprehension';
+import { getCognitivePrivacy, isDomainExcluded, setCognitiveStatus } from '@shared/comprehension';
 // Import du gestionnaire de contre-mesures pour les rituels
 import { countermeasureHandler } from './rituals/CountermeasureHandler';
 
@@ -62,6 +64,9 @@ class ContentScript {
   };
 
   private latestLCP: number = 0;
+  private learningQueue = new NavigationLearningQueue();
+  private readingTimer: number | null = null;
+  private pageQueuedForLearning = false;
 
   private constructor() {
     logger.info('🔍 SYMBIONT Content Script initializing...');
@@ -89,6 +94,7 @@ class ContentScript {
     this.setupObservers();
     this.setupEventListeners();
     this.performInitialAnalysis();
+    this.startMeaningfulReadingDetection();
     
     // Nettoyage à la fermeture
     window.addEventListener('beforeunload', this.cleanup.bind(this));
@@ -202,6 +208,52 @@ class ContentScript {
         }
       }
     });
+
+    // Le background attendait PAGE_VISIT, mais aucun producteur ne l'envoyait.
+    this.messageBus.sendToBackground({
+      type: 'PAGE_VISIT',
+      payload: {
+        url: this.pageData.url,
+        title: this.pageData.title,
+        visitCount: 1,
+      },
+    });
+
+  }
+
+  /** Attend une vraie lecture : durée seule longue, ou durée + interaction de défilement. */
+  private startMeaningfulReadingDetection(): void {
+    if (this.readingTimer !== null) window.clearInterval(this.readingTimer);
+    this.pageQueuedForLearning = false;
+    this.readingTimer = window.setInterval(() => void this.maybeQueueMeaningfulReading(), 5000);
+  }
+
+  private async maybeQueueMeaningfulReading(): Promise<void> {
+    if (this.pageQueuedForLearning || document.visibilityState !== 'visible') return;
+    const dwellMs = Date.now() - this.pageData.startTime;
+    const engaged = this.pageData.scrollData.totalDistance >= 400 || this.pageData.interactions.length > 0;
+    if (dwellMs < 45_000 && !(dwellMs >= 20_000 && engaged)) return;
+
+    try {
+      const stored = await chrome.storage.local.get('symbiont_llm_preferences');
+      if (!stored?.symbiont_llm_preferences?.enabled) return;
+      const parsed = new URL(this.pageData.url);
+      if (isDomainExcluded(parsed.hostname, await getCognitivePrivacy())) return;
+      await this.learningQueue.enqueue({
+        url: parsed.origin + parsed.pathname,
+        domain: parsed.hostname,
+        title: this.pageData.title,
+        text: document.body?.innerText ?? '',
+        visitedAt: Date.now(),
+      });
+      this.pageQueuedForLearning = true;
+      await setCognitiveStatus({ state: 'queued', updatedAt: Date.now(), domain: parsed.hostname, message: 'Lecture significative en attente de digestion.', queued: (await this.learningQueue.load()).length });
+      void chrome.runtime.sendMessage({ type: 'COGNITIVE_PAGE_READY' });
+      if (this.readingTimer !== null) window.clearInterval(this.readingTimer);
+      this.readingTimer = null;
+    } catch (error) {
+      logger.debug('Lecture significative non mise en file', error as Error);
+    }
   }
 
   private analyzeMainContent(): void {
@@ -295,6 +347,7 @@ class ContentScript {
     
     // Nouvelle analyse
     this.performInitialAnalysis();
+    this.startMeaningfulReadingDetection();
   }
 
   private handleVisibilityChange(): void {
@@ -394,6 +447,7 @@ class ContentScript {
   }
 
   private cleanup(): void {
+    if (this.readingTimer !== null) window.clearInterval(this.readingTimer);
     // Finalisation de la session
     this.finalizePage();
 

@@ -48,6 +48,25 @@ export class KnowledgeModel {
     return this.claims.get(id);
   }
 
+  remove(id: string): boolean {
+    return this.claims.delete(id);
+  }
+
+  removeByDomain(domain: string): number {
+    let removed = 0;
+    for (const [id, claim] of this.claims) {
+      if (claim.sources.includes(domain)) {
+        this.claims.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.claims.clear();
+  }
+
   /** Les `k` croyances les plus proches (cosinus) d'un vecteur, au-dessus de `min`. */
   retrieve(queryEmbedding: number[], k = 5, min = 0.15): Array<{ claim: Claim; sim: number }> {
     const scored: Array<{ claim: Claim; sim: number }> = [];

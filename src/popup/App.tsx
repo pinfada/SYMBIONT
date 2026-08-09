@@ -13,6 +13,7 @@ import SocialPanel from './components/SocialPanel';
 import SettingsPanel from './components/SettingsPanel';
 // Léger (pas de WebLLM) : l'écran « ce qui a bougé » s'affiche instantanément.
 import WhatMovedPanel from './components/WhatMovedPanel';
+import { CognitiveMurmurs } from './components/CognitiveMurmurs';
 
 // Chargé en lazy : le gros chunk WebLLM ne part que si l'onglet est ouvert.
 const LocalLLMPanel = React.lazy(() => import('./components/LocalLLMPanel'));
@@ -151,6 +152,7 @@ const App: React.FC = () => {
               <span>Votre Organisme Digital</span>
             </h2>
             <UnifiedOrganismViewer />
+            <CognitiveMurmurs />
             <div style={{ marginTop: '20px' }}>
               <OrganismNutrition />
             </div>

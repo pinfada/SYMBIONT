@@ -57,4 +57,13 @@ describe('detectWebGPU', () => {
     const res = await detectWebGPU();
     expect(res.available).toBe(false);
   });
+
+  it('returns unavailable when requestAdapter never settles', async () => {
+    jest.useFakeTimers();
+    setGpu({ requestAdapter: () => new Promise(() => undefined) });
+    const pending = detectWebGPU();
+    await jest.advanceTimersByTimeAsync(5_001);
+    await expect(pending).resolves.toEqual(expect.objectContaining({ available: false }));
+    jest.useRealTimers();
+  });
 });

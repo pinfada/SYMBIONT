@@ -11,6 +11,18 @@
 
 import { logger } from '@shared/utils/secureLogger';
 
+const DETECTION_TIMEOUT_MS = 5_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timeout`)), timeoutMs);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 export interface WebGPUSupport {
   /** true seulement si un adapter GPU réel a pu être obtenu. */
   available: boolean;
@@ -37,7 +49,11 @@ export async function detectWebGPU(): Promise<WebGPUSupport> {
       };
     }
 
-    const adapter = (await gpu.requestAdapter()) as
+    const adapter = (await withTimeout(
+      gpu.requestAdapter(),
+      DETECTION_TIMEOUT_MS,
+      'WebGPU requestAdapter',
+    )) as
       | { requestAdapterInfo?: () => Promise<{ vendor?: string; architecture?: string }> }
       | null;
 
@@ -51,7 +67,11 @@ export async function detectWebGPU(): Promise<WebGPUSupport> {
     let adapterInfo: string | undefined;
     try {
       if (typeof adapter.requestAdapterInfo === 'function') {
-        const info = await adapter.requestAdapterInfo();
+        const info = await withTimeout(
+          adapter.requestAdapterInfo(),
+          1_500,
+          'WebGPU requestAdapterInfo',
+        );
         adapterInfo = [info?.vendor, info?.architecture].filter(Boolean).join(' ') || undefined;
       }
     } catch {
@@ -63,7 +83,9 @@ export async function detectWebGPU(): Promise<WebGPUSupport> {
     logger.warn('detectWebGPU: échec de la détection', error as Error);
     return {
       available: false,
-      reason: 'Erreur lors de la détection de WebGPU.',
+      reason: error instanceof Error && /timeout/i.test(error.message)
+        ? "La détection WebGPU n'a pas répondu à temps. Réessaie ; si le problème persiste, recharge l'extension."
+        : 'Erreur lors de la détection de WebGPU.',
     };
   }
 }

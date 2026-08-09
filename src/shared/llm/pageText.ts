@@ -6,6 +6,7 @@
 
 export interface PageText {
   text: string;
+  url?: string;
   domain?: string;
   title?: string;
 }
@@ -59,6 +60,7 @@ export async function extractActivePageText(): Promise<PageText> {
 
   return {
     text,
+    ...(tab.url ? { url: tab.url } : {}),
     ...(domain ? { domain } : {}),
     ...(tab.title ? { title: tab.title } : {}),
   };

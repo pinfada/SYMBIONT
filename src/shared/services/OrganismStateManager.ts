@@ -20,7 +20,7 @@ export interface OrganismState {
 
   // Statistiques de navigation
   pagesVisited: number;
-  knowledgeGained: number;  // Points gagnés sur pages éducatives
+  knowledgeGained: number;  // Croyances réellement assimilées par la cognition
   socialInteractions: number;
 
   // Configuration visuelle
@@ -300,7 +300,6 @@ export class OrganismStateManager {
         energyGain = 15;
         xpGain = 25;
         this.state.consciousness = Math.min(100, this.state.consciousness + 5);
-        this.state.knowledgeGained += 1;
         break;
       case 'social':
         energyGain = 20;
@@ -328,14 +327,28 @@ export class OrganismStateManager {
     let xpGain = 5; // Base
     if (pageType === 'science' || pageType === 'learning') {
       xpGain = 15;
-      this.state.knowledgeGained += 1;
     } else if (pageType === 'social') {
       xpGain = 10;
       this.state.socialInteractions += 1;
     }
 
     this.state.experience += xpGain;
+    this.state.lastUpdate = Date.now();
     await this.saveState();
+    this.notifyListeners();
+  }
+
+  /** Aligne la statistique sur la taille réelle du modèle cognitif persistant. */
+  public async syncKnowledge(modelSize: number): Promise<void> {
+    const total = Math.max(0, Math.floor(modelSize));
+    if (total === this.state.knowledgeGained) return;
+    const added = Math.max(0, total - this.state.knowledgeGained);
+    this.state.knowledgeGained = total;
+    this.state.experience += added * 2;
+    this.state.consciousness = Math.min(100, this.state.consciousness + added * 0.2);
+    this.state.lastUpdate = Date.now();
+    await this.saveState();
+    this.notifyListeners();
   }
 
   public subscribe(callback: (state: OrganismState) => void): () => void {
@@ -418,6 +431,13 @@ export const organismStateManager = {
       _instance = OrganismStateManager.getInstance();
     }
     return _instance.onPageVisit(pageType);
+  },
+
+  async syncKnowledge(modelSize: number): Promise<void> {
+    if (!_instance) {
+      _instance = OrganismStateManager.getInstance();
+    }
+    return _instance.syncKnowledge(modelSize);
   },
 
   subscribe(callback: (state: OrganismState) => void): () => void {

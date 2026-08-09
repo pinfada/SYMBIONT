@@ -89,6 +89,7 @@ describe('readPage', () => {
     const outcome = await readPage(engine, { store, journal }, embed, 'texte', { domain: 'x.test', now: 500 });
     expect(outcome.surface).toBe(true);
     expect(outcome.modelSize).toBe(2);
+    expect(outcome.addedClaims).toBe(1);
     expect(await journal.since(0)).toHaveLength(1);
 
     const store2 = new KnowledgeStore({ storage });
@@ -101,10 +102,12 @@ describe('readPage', () => {
     const journal = new SurfaceJournal({ storage });
     const engine = makeEngine({ claims: ['une affirmation totalement inédite ici'] });
 
-    await readPage(engine, { store, journal }, embed, 'p1', { now: 1 });
+    const first = await readPage(engine, { store, journal }, embed, 'p1', { now: 1 });
     const after1 = (await store.load()).size();
-    await readPage(engine, { store, journal }, embed, 'p2', { now: 2 });
+    const second = await readPage(engine, { store, journal }, embed, 'p2', { now: 2 });
     expect(after1).toBe(1);
+    expect(first.addedClaims).toBe(1);
+    expect(second.addedClaims).toBe(0);
     expect((await store.load()).size()).toBe(1);
   });
 });

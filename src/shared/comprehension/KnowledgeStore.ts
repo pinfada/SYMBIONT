@@ -61,4 +61,24 @@ export class KnowledgeStore {
     }
     return pruned;
   }
+
+  async removeClaim(id: string): Promise<boolean> {
+    const model = await this.load();
+    const removed = model.remove(id);
+    if (removed) await this.save(model);
+    return removed;
+  }
+
+  async removeDomain(domain: string): Promise<number> {
+    const model = await this.load();
+    const removed = model.removeByDomain(domain);
+    if (removed) await this.save(model);
+    return removed;
+  }
+
+  async clear(): Promise<void> {
+    const model = await this.load();
+    model.clear();
+    await this.save(model);
+  }
 }
