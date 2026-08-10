@@ -242,7 +242,7 @@ function determineSuggestedAction(
       action: {
         ritualId: 'neural_sync',  // Using existing ritual since temporal-dephasing doesn't exist
         ritualName: 'Synchronisation Neurale',
-        reason: 'Friction critique détectée - Synchronisation d\'urgence',
+        reason: 'Activité DOM très élevée - activer une protection anti-fingerprinting temporaire',
         priority: ACTION_PRIORITY.CRITICAL
       }
     },
@@ -252,7 +252,7 @@ function determineSuggestedAction(
       action: {
         ritualId: 'vision-spectrale',
         ritualName: 'Vision Spectrale',
-        reason: 'Friction persistante - Révéler les éléments cachés',
+        reason: 'Activité DOM persistante - inspecter les éléments cachés',
         priority: ACTION_PRIORITY.HIGH
       }
     },
@@ -262,7 +262,7 @@ function determineSuggestedAction(
       action: {
         ritualId: 'meditation',
         ritualName: 'Méditation Quantique',
-        reason: 'Friction modérée - Augmenter la conscience',
+        reason: 'Activité DOM modérée - recalibrer le capteur',
         priority: ACTION_PRIORITY.MEDIUM
       }
     },

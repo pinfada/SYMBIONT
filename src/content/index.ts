@@ -156,6 +156,16 @@ class ContentScript {
     
     // Communication avec background
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (message.type === 'CALIBRATE_DOM_RESONANCE') {
+        sendResponse({
+          success: true,
+          ...this.domResonanceSensor.calibrate(
+            message.payload?.threshold ?? 0.7,
+            message.payload?.duration ?? 300_000,
+          ),
+        });
+        return true;
+      }
       this.messageBus.emit(message.type, {
         message,
         sender,

@@ -4,6 +4,7 @@ import { logger } from '@shared/utils/secureLogger';
 import { SecureRandom } from '@shared/utils/secureRandom';
 import { P2P_CONFIG } from '@/config/p2p.config';
 import { cryptoService } from './CryptoService';
+import { organismStateManager, type OrganismState } from '@shared/services/OrganismStateManager';
 
 export interface P2PPeer {
   id: string;
@@ -61,8 +62,24 @@ class P2PService {
   private constructor() {
     this.myId = this.getMyPeerId();
     this.loadMyOrganism();
+    this.bindCanonicalOrganismState();
     this.initializeSignaling();
     this.startDiscovery();
+  }
+
+  private bindCanonicalOrganismState(): void {
+    const apply = (state: OrganismState) => {
+      this.myOrganism = {
+        ...this.myOrganism,
+        id: this.myId,
+        name: 'Moi',
+        generation: state.evolutionStage,
+        energy: state.energy / 100,
+        consciousness: state.consciousness / 100,
+      };
+    };
+    apply(organismStateManager.getState());
+    organismStateManager.subscribe(apply);
   }
 
   static getInstance(): P2PService {
@@ -684,11 +701,11 @@ class P2PService {
           break;
 
         case 'energy_share':
-          this.handleEnergyShare(peerId, message.data);
+          await this.handleEnergyShare(peerId, message.data);
           break;
 
         case 'consciousness_sync':
-          this.handleConsciousnessSync(peerId);
+          await this.handleConsciousnessSync(peerId);
           break;
 
         case 'mutation_exchange':
@@ -705,19 +722,29 @@ class P2PService {
     }
   }
 
-  private handleEnergyShare(peerId: string, data: any): void {
+  private async handleEnergyShare(peerId: string, data: any): Promise<void> {
     const amount = data.amount || 0.1;
-    this.myOrganism.energy = Math.min(1, this.myOrganism.energy + amount);
-    this.saveOrganism();
+    const state = organismStateManager.getState();
+    await organismStateManager.updateState({
+      energy: Math.min(100, state.energy + amount * 100),
+      experience: state.experience + 10,
+      socialInteractions: state.socialInteractions + 1,
+      lastFeedTime: Date.now(),
+      mood: 'happy',
+    });
     logger.info(`P2P: Énergie reçue de ${peerId}: +${amount}`);
   }
 
-  private handleConsciousnessSync(peerId: string): void {
+  private async handleConsciousnessSync(peerId: string): Promise<void> {
     const peer = this.peers.get(peerId);
     if (peer && peer.organism) {
       const avg = (this.myOrganism.consciousness + peer.organism.consciousness) / 2;
-      this.myOrganism.consciousness = avg;
-      this.saveOrganism();
+      const state = organismStateManager.getState();
+      await organismStateManager.updateState({
+        consciousness: Math.max(0, Math.min(100, avg * 100)),
+        experience: state.experience + 5,
+        socialInteractions: state.socialInteractions + 1,
+      });
       logger.info(`P2P: Conscience synchronisée avec ${peerId}: ${avg}`);
     }
   }
@@ -734,11 +761,15 @@ class P2PService {
 
   private handleChatMessage(peerId: string, data: any): void {
     logger.info(`P2P: Message de ${peerId}: ${data.text}`);
-    // Stocker dans l'historique
+    this.storeChatMessage(peerId, data.text);
+  }
+
+  private storeChatMessage(from: string, text: string, to?: string): void {
     const messages = JSON.parse(localStorage.getItem('symbiont_p2p_messages') || '[]');
     messages.push({
-      from: peerId,
-      text: data.text,
+      from,
+      ...(to ? { to } : {}),
+      text,
       timestamp: Date.now()
     });
     localStorage.setItem('symbiont_p2p_messages', JSON.stringify(messages.slice(-100)));
@@ -863,10 +894,15 @@ class P2PService {
   }
 
   async shareEnergy(peerId: string, amount: number = 0.1): Promise<void> {
+    const peer = this.peers.get(peerId);
+    if (!peer?.dataChannel || peer.status !== 'connected') return;
     await this.sendMessage(peerId, 'energy_share', { amount });
-    // Réduire notre propre énergie
-    this.myOrganism.energy = Math.max(0, this.myOrganism.energy - amount);
-    this.saveOrganism();
+    const state = organismStateManager.getState();
+    await organismStateManager.updateState({
+      energy: Math.max(0, state.energy - amount * 100),
+      experience: state.experience + 5,
+      socialInteractions: state.socialInteractions + 1,
+    });
   }
 
   async syncConsciousness(peerId: string): Promise<void> {
@@ -886,9 +922,14 @@ class P2PService {
 
   async sendChat(text: string, peerId?: string): Promise<void> {
     if (peerId) {
+      const peer = this.peers.get(peerId);
+      if (!peer?.dataChannel || peer.status !== 'connected') return;
       await this.sendMessage(peerId, 'chat', { text });
+      this.storeChatMessage(this.myId, text, peerId);
     } else {
+      if (this.getConnectedCount() === 0) return;
       await this.broadcast('chat', { text });
+      this.storeChatMessage(this.myId, text);
     }
   }
 

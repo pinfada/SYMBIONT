@@ -69,6 +69,61 @@ interface RitualHistory {
   effects: unknown;
 }
 
+/** S'exécute dans le monde MAIN : les scripts du site voient réellement les wrappers. */
+function installMainWorldFingerprintProtection(duration: number): { success: boolean; active: string[]; duration: number } {
+  const root = window as typeof window & { __symbiontFingerprintRestore?: () => void };
+  if (root.__symbiontFingerprintRestore) return { success: true, active: ['canvas', 'webgl'], duration };
+
+  const canvasGet = CanvasRenderingContext2D.prototype.getImageData;
+  const canvasUrl = HTMLCanvasElement.prototype.toDataURL;
+  const glGet = WebGLRenderingContext.prototype.getParameter;
+  const gl2Get = typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext.prototype.getParameter : undefined;
+  const seedBuffer = new Uint32Array(1);
+  crypto.getRandomValues(seedBuffer);
+  const seed = seedBuffer[0];
+  const noise = (index: number) => ((Math.imul(seed ^ index, 2654435761) >>> 0) % 3) - 1;
+
+  CanvasRenderingContext2D.prototype.getImageData = function (...args: Parameters<typeof canvasGet>) {
+    const image = canvasGet.apply(this, args);
+    for (let i = 0; i < image.data.length; i += Math.max(4, Math.floor(image.data.length / 128))) {
+      image.data[i] = Math.max(0, Math.min(255, image.data[i] + noise(i)));
+    }
+    return image;
+  };
+  HTMLCanvasElement.prototype.toDataURL = function (...args: Parameters<typeof canvasUrl>) {
+    const ctx = this.getContext('2d');
+    if (!ctx || this.width < 1 || this.height < 1) return canvasUrl.apply(this, args);
+    const pixel = canvasGet.call(ctx, 0, 0, 1, 1);
+    const original = new Uint8ClampedArray(pixel.data);
+    pixel.data[0] = Math.max(0, Math.min(255, pixel.data[0] + noise(0)));
+    ctx.putImageData(pixel, 0, 0);
+    try { return canvasUrl.apply(this, args); }
+    finally { pixel.data.set(original); ctx.putImageData(pixel, 0, 0); }
+  };
+  WebGLRenderingContext.prototype.getParameter = function (parameter: number) {
+    if (parameter === 0x1f00) return 'SYMBIONT';
+    if (parameter === 0x1f01) return 'Protected Renderer';
+    return glGet.call(this, parameter);
+  };
+  if (gl2Get) {
+    WebGL2RenderingContext.prototype.getParameter = function (parameter: number) {
+      if (parameter === 0x1f00) return 'SYMBIONT';
+      if (parameter === 0x1f01) return 'Protected Renderer';
+      return gl2Get.call(this, parameter);
+    };
+  }
+
+  root.__symbiontFingerprintRestore = () => {
+    CanvasRenderingContext2D.prototype.getImageData = canvasGet;
+    HTMLCanvasElement.prototype.toDataURL = canvasUrl;
+    WebGLRenderingContext.prototype.getParameter = glGet;
+    if (gl2Get) WebGL2RenderingContext.prototype.getParameter = gl2Get;
+    delete root.__symbiontFingerprintRestore;
+  };
+  window.setTimeout(() => root.__symbiontFingerprintRestore?.(), duration);
+  return { success: true, active: ['canvas', 'webgl'], duration };
+}
+
 const AVAILABLE_RITUALS: Ritual[] = [
   {
     id: 'vision-spectrale',
@@ -87,7 +142,7 @@ const AVAILABLE_RITUALS: Ritual[] = [
   {
     id: 'meditation',
     name: 'Méditation Quantique',
-    description: 'Augmente la conscience par la contemplation des motifs fractals',
+    description: 'Recalibre temporairement le capteur DOM pour filtrer les faux positifs',
     type: 'individual',
     icon: '🧘‍♀️',
     cost: 10,
@@ -142,7 +197,7 @@ const AVAILABLE_RITUALS: Ritual[] = [
   {
     id: 'neural_sync',
     name: 'Synchronisation Neurale',
-    description: 'Aligne vos patterns neuronaux avec la fréquence universelle',
+    description: 'Active sur cet onglet une protection anti-fingerprinting mesurable et réversible',
     type: 'individual',
     icon: '🧠',
     cost: 30,
@@ -263,15 +318,15 @@ const MysticalPanel: React.FC = () => {
             return;
           case 'normal':
             murmurType = 'info';
-            murmurMessage = `🌊 Légère friction détectée (${(resonance * 100).toFixed(0)}%)`;
+            murmurMessage = `🌊 Activité DOM légère (${(resonance * 100).toFixed(0)}%)`;
             break;
           case 'active':
             murmurType = 'warning';
-            murmurMessage = `⚡ Friction significative: ${state.description}`;
+            murmurMessage = `⚡ Activité DOM inhabituelle : ${state.description}`;
             break;
           case 'critical':
             murmurType = 'critical';
-            murmurMessage = `🔥 Friction critique! ${state.description}`;
+            murmurMessage = `🔎 Activité DOM très élevée — diagnostic conseillé : ${state.description}`;
             break;
         }
 
@@ -492,6 +547,38 @@ const MysticalPanel: React.FC = () => {
     if (ritual.requirements?.secretCode) {
       if (providedSecretCode !== ritual.requirements.secretCode) {
         addNotification('Code secret incorrect !');
+        return;
+      }
+    }
+
+    // Aucun coût ni cooldown sans confirmation de l'effet technique annoncé.
+    if (ritual.id === 'meditation' || ritual.id === 'neural_sync') {
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab?.id) throw new Error('Aucun onglet actif');
+        const response = ritual.id === 'meditation'
+          ? await chrome.tabs.sendMessage(tab.id, {
+              type: 'CALIBRATE_DOM_RESONANCE',
+              payload: { threshold: 0.7, duration: 5 * 60 * 1000 },
+            })
+          : (await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              world: 'MAIN',
+              func: installMainWorldFingerprintProtection,
+              args: [10 * 60 * 1000],
+            }))[0]?.result;
+        const technicalResponse = response as {
+          success?: boolean; active?: string[]; threshold?: number; error?: string;
+        } | undefined;
+        if (!technicalResponse?.success) throw new Error(technicalResponse?.error || 'Activation non confirmée');
+        if (ritual.id === 'meditation') {
+          addMurmur(`🧘 Capteur recalibré 5 min · seuil ${technicalResponse.threshold ?? 0.7} · aucun script bloqué`, 'info');
+        } else {
+          addMurmur(`🛡️ Protection active 10 min sur cet onglet · ${technicalResponse.active?.join(', ') || 'anti-fingerprinting'}`, 'info');
+        }
+      } catch (error) {
+        addMurmur(`⚠️ Effet technique non activé : ${error instanceof Error ? error.message : 'onglet incompatible'}`, 'warning');
+        addNotification('Rituel annulé : aucune protection technique confirmée.');
         return;
       }
     }
@@ -1184,4 +1271,4 @@ const MysticalPanel: React.FC = () => {
   );
 };
 
-export default MysticalPanel; 
+export default MysticalPanel;

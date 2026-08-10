@@ -16,6 +16,8 @@ export class DOMResonanceSensor {
   private emaAlpha: number = 0.2; // Facteur de lissage EMA
   private smoothedResonance: number = 0;
   private idleCallbackId: number | null = null;
+  private resonanceThreshold = 0.4;
+  private calibrationTimer: number | null = null;
 
   // Métriques de performance
   private metrics = {
@@ -74,6 +76,11 @@ export class DOMResonanceSensor {
     if (this.idleCallbackId !== null) {
       cancelIdleCallback(this.idleCallbackId);
       this.idleCallbackId = null;
+    }
+
+    if (this.calibrationTimer !== null) {
+      window.clearTimeout(this.calibrationTimer);
+      this.calibrationTimer = null;
     }
 
     logger.info('DOMResonanceSensor stopped', { metrics: this.metrics });
@@ -233,7 +240,7 @@ export class DOMResonanceSensor {
     }
 
     // Configuration du seuil selon proposition_amelioration.md Phase 1.1
-    const RESONANCE_THRESHOLD = 0.4; // Augmenté de 0.3 à 0.4 pour réduire les faux positifs
+    const RESONANCE_THRESHOLD = this.resonanceThreshold;
 
     // Émission uniquement si le signal dépasse le seuil de bruit
     if (this.smoothedResonance > RESONANCE_THRESHOLD) {
@@ -285,6 +292,17 @@ export class DOMResonanceSensor {
   /**
    * Calcule la corrélation entre jitter DOM et latence réseau
    */
+  /** Filtre temporairement davantage le bruit ; ne bloque ni scripts ni réseau. */
+  calibrate(threshold: number, duration: number): { threshold: number; duration: number } {
+    this.resonanceThreshold = Math.max(0.4, Math.min(1.5, threshold));
+    if (this.calibrationTimer !== null) window.clearTimeout(this.calibrationTimer);
+    this.calibrationTimer = window.setTimeout(() => {
+      this.resonanceThreshold = 0.4;
+      this.calibrationTimer = null;
+    }, Math.max(1_000, duration));
+    return { threshold: this.resonanceThreshold, duration };
+  }
+
   calculateCorrelation(networkLatency: number[]): number {
     if (this.jitterBuffer.length < 10 || networkLatency.length < 10) {
       return 0; // Pas assez de données pour une corrélation significative

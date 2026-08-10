@@ -35,8 +35,7 @@ export class CountermeasureHandler {
     // Écouter les messages du background
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'INJECT_COUNTERMEASURE') {
-        this.handleCountermeasure(message.payload);
-        sendResponse({ success: true });
+        sendResponse(this.handleCountermeasure(message.payload));
       } else if (message.type === 'ANALYZE_TRACKERS') {
         const trackers = this.analyzePageTrackers();
         sendResponse({ trackers });
@@ -52,24 +51,23 @@ export class CountermeasureHandler {
   /**
    * Gère l'application d'une contre-mesure
    */
-  private handleCountermeasure(payload: CountermeasureConfig): void {
+  private handleCountermeasure(payload: CountermeasureConfig): { success: boolean; active: string[]; duration?: number; error?: string } {
     const { countermeasure, config } = payload;
-
-    switch (countermeasure) {
-      case 'NETWORK_LATENCY':
-        this.applyNetworkLatency(payload);
-        break;
-      case 'DOM_NOISE':
-        this.applyDOMNoise(config);
-        break;
-      case 'FINGERPRINT_POISON':
-        this.applyFingerprintPoison(config);
-        break;
-      case 'FINGERPRINT_PROTECTION':
-        this.applyFingerprintProtection(config);
-        break;
-      default:
-        logger.warn('[CountermeasureHandler] Unknown countermeasure:', countermeasure);
+    try {
+      switch (countermeasure) {
+        case 'NETWORK_LATENCY': this.applyNetworkLatency(payload); break;
+        case 'DOM_NOISE': this.applyDOMNoise(config); break;
+        case 'FINGERPRINT_POISON': this.applyFingerprintPoison(config); break;
+        case 'FINGERPRINT_PROTECTION': this.applyFingerprintProtection(config); break;
+        default: return { success: false, active: [], error: 'Contre-mesure inconnue' };
+      }
+      const active = countermeasure === 'FINGERPRINT_PROTECTION'
+        ? this.fingerprintProtection.getActiveProtections()
+        : [countermeasure.toLowerCase()];
+      return { success: active.length > 0, active, ...(config?.duration ? { duration: config.duration } : {}) };
+    } catch (error) {
+      logger.error('[CountermeasureHandler] Activation failed', error as Error);
+      return { success: false, active: [], error: error instanceof Error ? error.message : 'Activation échouée' };
     }
   }
 

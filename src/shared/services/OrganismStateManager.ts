@@ -35,6 +35,14 @@ export interface OrganismState {
   lastUpdate: number;       // Timestamp de la dernière mise à jour
 }
 
+export function evolutionStageForExperience(experience: number): number {
+  const xpThresholds = [0, 100, 300, 600, 1000, 1500, 2100, 2800, 3600, 4500];
+  for (let i = xpThresholds.length - 1; i >= 0; i--) {
+    if (experience >= xpThresholds[i]) return i + 1;
+  }
+  return 1;
+}
+
 export class OrganismStateManager {
   private static instance: OrganismStateManager;
   private state: OrganismState;
@@ -253,18 +261,10 @@ export class OrganismStateManager {
   }
 
   private updateEvolutionStage(): void {
-    // Stade basé sur l'expérience totale
-    const xpThresholds = [0, 100, 300, 600, 1000, 1500, 2100, 2800, 3600, 4500];
-    let stage = 1;
-
-    for (let i = xpThresholds.length - 1; i >= 0; i--) {
-      if (this.state.experience >= xpThresholds[i]) {
-        stage = i + 1;
-        break;
-      }
-    }
-
-    this.state.evolutionStage = stage;
+    this.state.evolutionStage = Math.max(
+      this.state.evolutionStage,
+      evolutionStageForExperience(this.state.experience),
+    );
   }
 
   // Méthodes publiques
@@ -274,9 +274,16 @@ export class OrganismStateManager {
   }
 
   public async updateState(updates: Partial<OrganismState>): Promise<void> {
+    const experience = Math.max(this.state.experience, updates.experience ?? this.state.experience);
     this.state = {
       ...this.state,
       ...updates,
+      experience,
+      evolutionStage: Math.max(
+        this.state.evolutionStage,
+        updates.evolutionStage ?? 1,
+        evolutionStageForExperience(experience),
+      ),
       lastUpdate: Date.now()
     };
 
@@ -374,6 +381,18 @@ export class OrganismStateManager {
     const operationId = backpressureController.startOperation('write', 'organism_state');
 
     try {
+      // Plusieurs contextes d'extension peuvent écrire cet état. Un contexte
+      // périmé ne doit jamais faire perdre de l'XP ni régresser un stade.
+      const persisted = (await chrome.storage.local.get('organism_state')).organism_state as OrganismState | undefined;
+      if (persisted) {
+        this.state.experience = Math.max(this.state.experience, persisted.experience ?? 0);
+        this.state.evolutionStage = Math.max(
+          this.state.evolutionStage,
+          persisted.evolutionStage ?? 1,
+          evolutionStageForExperience(this.state.experience),
+        );
+      }
+      this.state.lastUpdate = Date.now();
       await chrome.storage.local.set({
         organism_state: this.state
       });
