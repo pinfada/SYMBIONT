@@ -22,6 +22,10 @@ export { digestPage } from './digest';
 export type { DigestResult } from './digest';
 export { KnowledgeStore } from './KnowledgeStore';
 export type { KVStorage } from './KnowledgeStore';
+export {
+  buildChatMemoryContext,
+  isMemoryOverviewRequest,
+} from './chatMemoryContext';
 export { SurfaceJournal, partitionSurface } from './SurfaceJournal';
 export type { SurfaceEntry } from './SurfaceJournal';
 export { readPage } from './readingService';
