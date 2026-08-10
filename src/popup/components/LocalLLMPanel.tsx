@@ -46,6 +46,8 @@ import {
   NavigationLearningQueue,
   applyReadingEffects,
   getCalibratedSurfaceThreshold,
+  buildChatMemoryContext,
+  isMemoryOverviewRequest,
 } from '@shared/comprehension';
 import { organismStateManager } from '@shared/services/OrganismStateManager';
 
@@ -304,31 +306,46 @@ const LocalLLMPanel: React.FC = () => {
     // RAG local : injecte dans le chat les croyances réellement assimilées.
     // Auparavant la mémoire persistait, mais le modèle ne la voyait jamais.
     let memoryContext =
-      '\n\nLa mémoire de navigation est encore vide. Dis-le clairement si la question porte sur les pages consultées.';
+      '\n\nMÉMOIRE DE NAVIGATION : indisponible. Si la question porte sur les croyances, dis clairement que tu ne peux pas consulter la mémoire pour le moment.';
+    let memoryOverview = false;
     try {
       const model = await knowledgeRef.current.load();
-      const queryEmbedding = await currentEmbed()(prompt);
-      const memories = model.retrieve(queryEmbedding, 6, 0.08).map(({ claim }) => claim.text);
-      if (memories.length > 0) {
-        memoryContext =
-          `\n\nMémoire issue de la navigation (à distinguer des connaissances générales) :\n- ${memories.join('\n- ')}`;
-      }
+      memoryOverview = isMemoryOverviewRequest(prompt);
+      const relevantClaims = memoryOverview
+        ? []
+        : model.retrieve(await currentEmbed()(prompt), 6, 0.08).map(({ claim }) => claim);
+      memoryContext = buildChatMemoryContext(prompt, model.all(), relevantClaims).text;
     } catch (e) {
       logger.warn('LocalLLMPanel: récupération de mémoire échouée', e as Error);
     }
 
-    const chatMessages: ChatMessage[] = [
-      {
-        role: 'system',
-        content:
-          "Tu es le noyau cognitif local de SYMBIONT, une extension de navigateur qui fait évoluer un organisme numérique à partir de la navigation. " +
-          "SYMBIONT observe localement les pages et interactions, assimile des affirmations dans un modèle du monde persistant, puis détecte ce qui complète, déplace ou contredit cette compréhension. " +
-          "Le contenu de navigation reste sur l'appareil. Réponds de façon concise, concrète et utile, en français. " +
-          "Utilise la mémoire fournie quand elle est pertinente, sans inventer de visite ni de fait." +
-          memoryContext,
-      },
-      ...history.map((b) => ({ role: b.role, content: b.content }) as ChatMessage),
-    ];
+    const chatMessages: ChatMessage[] = memoryOverview
+      ? [
+          {
+            role: 'system',
+            content:
+              "Tu synthétises la mémoire cognitive locale de SYMBIONT. La liste fournie par l'utilisateur est ta seule source. " +
+              "Elle contient des affirmations mémorisées, appelées croyances. Résume leurs thèmes en français et cite quelques exemples présents dans la liste. " +
+              "N'explique pas les capacités de SYMBIONT, ne parle pas de politique de confidentialité et ne prétends jamais que la mémoire est absente si la liste n'est pas vide. " +
+              "N'ajoute aucune information qui ne figure pas dans la liste.",
+          },
+          {
+            role: 'user',
+            content: `${memoryContext}\n\nDemande : ${prompt}`,
+          },
+        ]
+      : [
+          {
+            role: 'system',
+            content:
+              "Tu es le noyau cognitif local de SYMBIONT, une extension de navigateur qui fait évoluer un organisme numérique à partir de la navigation. " +
+              "SYMBIONT observe localement les pages et interactions, assimile des affirmations dans un modèle du monde persistant, puis détecte ce qui complète, déplace ou contredit cette compréhension. " +
+              "Le contenu de navigation reste sur l'appareil. Réponds de façon concise, concrète et utile, en français. " +
+              "Utilise la mémoire fournie quand elle est pertinente, sans inventer de visite ni de fait." +
+              memoryContext,
+          },
+          ...history.map((b) => ({ role: b.role, content: b.content }) as ChatMessage),
+        ];
 
     const abort = new AbortController();
     abortRef.current = abort;
