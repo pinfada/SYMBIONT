@@ -45,11 +45,15 @@ class SimpleCircuitBreaker {
 
 class SimplePersistentQueue {
   private key = 'symbiont_messages'
+  // Borne dure : sans elle, popup fermé = échecs en série = file qui grossit
+  // indéfiniment dans le storage. On garde les messages les plus récents.
+  private readonly maxSize = 100
   constructor() {}
   async enqueue(msg: Message) {
     logger.info('[ResilientMessageBus] enqueue', msg)
     const arr = JSON.parse(await swLocalStorage.getItem(this.key) || '[]')
     arr.push(msg)
+    while (arr.length > this.maxSize) arr.shift()
     await swLocalStorage.setItem(this.key, JSON.stringify(arr))
     logger.info('[ResilientMessageBus] enqueue OK', arr.length)
   }
@@ -111,8 +115,7 @@ export class ResilientMessageBus {
     const maxRetries = strategy?.maxRetries || 2
     while (retries <= maxRetries) {
       try {
-        // Simule l'envoi (à remplacer par chrome.runtime.sendMessage ou autre)
-        await this.simulateSend()
+        await this.dispatch(message)
         this.circuitBreaker.recordSuccess()
         return { success: true }
       } catch (_error) {
@@ -128,8 +131,25 @@ export class ResilientMessageBus {
     }
     return { success: false, queued: true, error: 'Unknown error' }
   }
-  private async simulateSend() {
-    return { success: true, id: `sim_${Date.now()}` }
+  /**
+   * Envoi réel vers les autres contextes de l'extension (popup, offscreen).
+   * Longtemps resté un `simulateSend()` : les 38 messages du background
+   * (ORGANISM_UPDATE, résultats d'invitation, métriques…) ne partaient
+   * jamais et le popup retombait sur son organisme par défaut.
+   */
+  private async dispatch(message: Message): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      throw new Error('chrome.runtime indisponible')
+    }
+    try {
+      await chrome.runtime.sendMessage(message)
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error)
+      // Diffusion sans auditeur (popup fermé) : pas une panne, et réessayer
+      // n'y changerait rien — on considère le message délivré à personne.
+      if (/Receiving end does not exist|message port closed/i.test(text)) return
+      throw error
+    }
   }
 
   private getBackoff(type: string = 'immediate', attempt: number) {

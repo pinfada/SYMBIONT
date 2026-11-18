@@ -91,13 +91,17 @@ const SocialPanel: React.FC = () => {
     // Mise à jour régulière
     const interval = setInterval(updateContacts, 3000);
 
-    // Écouter les messages P2P
-    p2pService.onMessage((message) => {
+    // Écouter les messages P2P (désinscription au démontage : sans elle,
+    // chaque visite de l'onglet Social empilait un handler de plus).
+    const unsubscribe = p2pService.onMessage((message) => {
       logger.info('Message social reçu:', message);
       updateContacts();
     });
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      unsubscribe();
+    };
   }, []);
 
   // Génération d'un code d'invitation AUTO-PORTEUR : la charge génétique est

@@ -163,7 +163,26 @@ export function parseForagingTargets(
   } catch (error) {
     logger.warn('Foraging: JSON non parsable, aucune cible', error as Error);
   }
-  return [];
+
+  // Les très petits modèles suivent parfois correctement la tâche mais pas le
+  // format JSON. Récupère alors leurs questions en liste, sans en inventer.
+  const questions = raw
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^(?:[-*•]|\d+[.)])\s*/, '')
+        .replace(/^(?:question|q)\s*:\s*/i, '')
+        .trim(),
+    )
+    .filter((line) => line.length >= 8 && line.includes('?'));
+
+  return questions.slice(0, Math.max(0, limit)).map((question) => ({
+    question,
+    rationale: "Question proposée par le modèle à partir des croyances sélectionnées.",
+    weight: 0.1,
+    seedIds: [],
+  }));
 }
 
 /**

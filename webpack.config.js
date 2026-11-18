@@ -46,7 +46,10 @@ module.exports = (env) => ({
         exclude: /node_modules/
       },
       {
-        test: /popup\/index\.css$/,
+        // [\/\\] : sous Windows les chemins de ressources utilisent des
+        // antislashs — avec /popup\/index\.css$/ la règle ne matchait jamais
+        // et dist/popup/index.css n'était pas émis (404 dans le popup).
+        test: /popup[\/\\]index\.css$/,
         use: [
           MiniCssExtractPlugin.loader,
           'css-loader',
@@ -54,7 +57,7 @@ module.exports = (env) => ({
         ]
       },
       {
-        test: /(?<!popup\/index)\.css$/,
+        test: /(?<!popup[\/\\]index)\.css$/,
         use: [
           'style-loader',
           'css-loader',

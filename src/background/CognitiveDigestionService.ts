@@ -1,6 +1,7 @@
 import { NavigationLearningQueue, KnowledgeStore, SurfaceJournal, readPage, applyReadingEffects, DietLog, decideAgency, getCognitivePrivacy, isDomainExcluded, setCognitiveStatus, getCalibratedSurfaceThreshold } from '@shared/comprehension';
 import { HashingEmbedder, hashingEmbedFn } from '@shared/comprehension';
 import { OffscreenLLMClient, llmPreferences } from '@shared/llm';
+import { ensureOffscreenForLLM } from './CognitiveOffscreen';
 import { logger } from '@shared/utils/secureLogger';
 
 export const COGNITIVE_PAGE_READY = 'COGNITIVE_PAGE_READY';
@@ -15,7 +16,9 @@ async function drainNavigationQueue(): Promise<void> {
     return;
   }
 
-  const engine = new OffscreenLLMClient({ timeoutMs: 180000 });
+  // `ensure` injecté : depuis le service worker, un message runtime ne peut
+  // pas atteindre son propre contexte — on garantit l'offscreen en direct.
+  const engine = new OffscreenLLMClient({ timeoutMs: 180000, ensure: ensureOffscreenForLLM });
   await engine.syncStatus(5000);
   if (!engine.isReady()) {
     await setCognitiveStatus({ state: 'unavailable', updatedAt: Date.now(), message: 'Le moteur local est arrêté. Ouvre Cognition pour le relancer.' });

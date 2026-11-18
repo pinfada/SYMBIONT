@@ -47,7 +47,7 @@ export class OrganismStateManager {
   private static instance: OrganismStateManager;
   private state: OrganismState;
   private listeners: Set<(state: OrganismState) => void> = new Set();
-  private syncInterval: number | null = null;
+  private syncInterval: ReturnType<typeof setTimeout> | null = null;
 
   // Nouveaux champs pour la gestion adaptative
   private lastSavedState: string = '';  // Hash de l'état pour détecter les changements
@@ -58,7 +58,11 @@ export class OrganismStateManager {
 
   private constructor() {
     this.state = this.getDefaultState();
-    this.initializeState();
+    // Fire-and-forget : un rejet ici ne doit jamais devenir une unhandled
+    // rejection (elle tuerait le processus hôte, worker Jest compris).
+    this.initializeState().catch((error) => {
+      logger.error('Failed to initialize organism state:', error);
+    });
     this.startAdaptiveSyncLoop();
   }
 
@@ -107,7 +111,9 @@ export class OrganismStateManager {
       logger.error('Failed to load organism state:', error);
     }
 
-    // Écouter les changements du storage
+    // Écouter les changements du storage. Absent dans certains contextes
+    // (tests, pages hors extension) : on continue sans synchronisation externe.
+    if (!chrome?.storage?.onChanged?.addListener) return;
     chrome.storage.onChanged.addListener((changes, namespace) => {
       if (namespace === 'local' && changes.organism_state) {
         const newState = changes.organism_state.newValue;
@@ -135,10 +141,12 @@ export class OrganismStateManager {
         this.BASE_SYNC_INTERVAL * Math.max(circadianMultiplier, 1) * backpressureMultiplier
       );
 
-      this.syncInterval = window.setTimeout(() => {
-        this.performAdaptiveSync();
+      // setTimeout global (pas window.setTimeout) : ce manager est aussi
+      // importé depuis des contextes sans window (service worker, tests).
+      this.syncInterval = setTimeout(() => {
+        void this.performAdaptiveSync();
         scheduleNextSync();
-      }, adaptiveInterval) as unknown as number;
+      }, adaptiveInterval);
     };
 
     scheduleNextSync();

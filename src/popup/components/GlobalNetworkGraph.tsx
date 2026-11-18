@@ -140,7 +140,9 @@ export const GlobalNetworkGraph: React.FC = () => {
       loadP2PData(); // Recharger les données
     };
 
-    p2pService.onMessage(handleP2PMessage);
+    // Désinscription obligatoire : cet effet se ré-exécute à chaque
+    // changement de loadP2PData, les handlers s'empilaient sinon.
+    const unsubscribe = p2pService.onMessage(handleP2PMessage);
 
     // Charger les données initiales
     loadP2PData();
@@ -150,6 +152,7 @@ export const GlobalNetworkGraph: React.FC = () => {
 
     return () => {
       clearInterval(interval);
+      unsubscribe();
       if (animationRef.current) {
         cancelAnimationFrame(animationRef.current);
       }

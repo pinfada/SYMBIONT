@@ -25,7 +25,9 @@ export const P2P_CONFIG = {
 
   // Configuration des timeouts
   TIMEOUTS: {
-    DISCOVERY_INTERVAL: 2000,      // Annonce toutes les 2 secondes
+    // 5 s : chaque annonce est rediffusée à TOUS les pairs par le serveur
+    // (O(n²)) — à 2 s le réseau saturait dès quelques dizaines de pairs.
+    DISCOVERY_INTERVAL: 5000,
     PEER_TIMEOUT: 30000,           // Déconnexion après 30 secondes
     HEARTBEAT_INTERVAL: 10000,     // Ping toutes les 10 secondes
     CONNECTION_TIMEOUT: 15000      // Timeout de connexion 15 secondes

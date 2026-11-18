@@ -5,6 +5,13 @@ import { SecureRandom } from '@shared/utils/secureRandom';
 import { P2P_CONFIG } from '@/config/p2p.config';
 import { cryptoService } from './CryptoService';
 import { organismStateManager, type OrganismState } from '@shared/services/OrganismStateManager';
+import {
+  parsePeerMessage,
+  sanitizeAnnounceProfile,
+  clampShareAmount,
+  clampConsciousness,
+  PeerRateLimiter,
+} from './p2p/messageValidation';
 
 export interface P2PPeer {
   id: string;
@@ -57,7 +64,14 @@ class P2PService {
   private broadcastChannel: BroadcastChannel | null = null;
   private signalingSocket: WebSocket | null = null;
   private messageHandlers: Map<string, (msg: P2PMessage) => void> = new Map();
-  private discoveryInterval?: NodeJS.Timeout;
+  private discoveryInterval?: ReturnType<typeof setInterval>;
+  private signalingPingInterval: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = 5000;
+  private connectingSignaling = false;
+  private readonly rateLimiter = new PeerRateLimiter();
+  /** Candidats ICE arrivés avant setRemoteDescription, par pair. */
+  private pendingIceCandidates: Map<string, RTCIceCandidateInit[]> = new Map();
 
   private constructor() {
     this.myId = this.getMyPeerId();
@@ -158,15 +172,13 @@ class P2PService {
         this.handleSignalingMessage(event.data);
       };
       logger.info('P2P: BroadcastChannel initialisé avec succès');
-      console.log('P2P: BroadcastChannel prêt pour la découverte locale');
     } catch (e) {
       logger.warn('P2P: BroadcastChannel non disponible:', e);
-      console.warn('P2P: BroadcastChannel error:', e);
     }
 
     // Méthode 2: WebSocket pour signaling global
     // Maintenant actif avec WSS sur Render !
-    this.connectToSignalingServer();
+    void this.connectToSignalingServer();
     logger.info('P2P: Tentative de connexion au serveur de signaling WSS...');
 
     // Méthode 3: DHT via WebTorrent (vraiment décentralisé)
@@ -174,116 +186,156 @@ class P2PService {
   }
 
   private async connectToSignalingServer(): Promise<void> {
-    // Serveur de signaling pour découverte globale
-    const SIGNALING_SERVERS = P2P_CONFIG.SIGNALING_SERVERS;
+    // Single-flight : une seule tentative de connexion à la fois, sinon
+    // chaque déconnexion empilait des reconnexions (et leurs pings) en parallèle.
+    if (this.connectingSignaling) return;
+    this.connectingSignaling = true;
+    try {
+      for (const server of P2P_CONFIG.SIGNALING_SERVERS) {
+        const socket = await this.trySignalingServer(server);
+        if (socket) {
+          this.attachSignalingSocket(socket, server);
+          this.reconnectDelayMs = 5000; // succès : réarmer le backoff
+          return;
+        }
+      }
+      logger.warn('P2P: Aucun serveur de signaling disponible, mode local uniquement');
+      this.scheduleReconnect();
+    } finally {
+      this.connectingSignaling = false;
+    }
+  }
 
-    // Essayer les serveurs dans l'ordre
-    for (const server of SIGNALING_SERVERS) {
+  /** Ouvre un socket vers `server` ; null si échec/timeout (socket refermée). */
+  private trySignalingServer(server: string): Promise<WebSocket | null> {
+    return new Promise((resolve) => {
+      logger.info(`P2P: Tentative de connexion à ${server}...`);
+      let socket: WebSocket;
       try {
-        logger.info(`P2P: Tentative de connexion à ${server}...`);
-        this.signalingSocket = new WebSocket(server);
-
-        // Attendre la connexion avec timeout
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            reject(new Error('Connection timeout'));
-          }, 5000);
-
-          this.signalingSocket!.onopen = () => {
-            clearTimeout(timeout);
-            logger.info(`P2P: ✅ Connecté au serveur de signaling ${server}`);
-            console.log(`P2P: Connected to signaling server: ${server}`);
-
-            // S'annoncer au serveur
-            this.signalingSocket?.send(JSON.stringify({
-              type: 'announce',
-              peerId: this.myId,
-              organism: this.myOrganism
-            }));
-
-            // Envoyer un ping régulièrement pour maintenir la connexion
-            setInterval(() => {
-              if (this.signalingSocket?.readyState === WebSocket.OPEN) {
-                this.signalingSocket.send(JSON.stringify({
-                  type: 'ping',
-                  peerId: this.myId
-                }));
-              }
-            }, P2P_CONFIG.TIMEOUTS.HEARTBEAT_INTERVAL);
-
-            resolve();
-          };
-
-          this.signalingSocket!.onerror = (error) => {
-            clearTimeout(timeout);
-            logger.warn(`P2P: Erreur serveur ${server}:`, error);
-            reject(error);
-          };
-        });
-
-        // Gérer les messages du serveur
-        this.signalingSocket.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-
-            switch(data.type) {
-              case 'peers_list':
-                // Liste des pairs connectés
-                logger.info(`P2P: Reçu liste de ${data.peers?.length || 0} pairs`);
-                data.peers?.forEach((peer: any) => {
-                  if (!this.peers.has(peer.peerId)) {
-                    this.connectToPeer(peer.peerId, peer.organism);
-                  }
-                });
-                break;
-
-              case 'peer_left': {
-                // Un pair s'est déconnecté
-                logger.info(`P2P: Pair déconnecté: ${data.peerId}`);
-                const peer = this.peers.get(data.peerId);
-                if (peer) {
-                  peer.connection.close();
-                  this.peers.delete(data.peerId);
-                }
-                break;
-              }
-
-              case 'pong':
-                // Réponse au ping
-                break;
-
-              case 'error':
-                logger.error('P2P: Erreur serveur:', data.message);
-                break;
-
-              default:
-                // Messages de signaling WebRTC
-                this.handleSignalingMessage(data);
-            }
-          } catch (error) {
-            logger.error('P2P: Erreur parsing message:', error);
-          }
-        };
-
-        this.signalingSocket.onclose = () => {
-          logger.warn(`P2P: Déconnecté du serveur ${server}`);
-          console.warn('P2P: Disconnected from signaling server');
-          // Tentative de reconnexion après 5 secondes
-          setTimeout(() => this.connectToSignalingServer(), 5000);
-        };
-
-        break; // Si connexion réussie, arrêter d'essayer les autres serveurs
-
+        socket = new WebSocket(server);
       } catch (e) {
         logger.warn(`P2P: Impossible de se connecter à ${server}:`, e);
-        console.warn(`P2P: Failed to connect to ${server}`, e);
+        resolve(null);
+        return;
       }
-    }
+      const timeout = setTimeout(() => {
+        socket.close();
+        resolve(null);
+      }, 5000);
+      socket.onopen = () => {
+        clearTimeout(timeout);
+        resolve(socket);
+      };
+      socket.onerror = () => {
+        clearTimeout(timeout);
+        logger.warn(`P2P: Erreur serveur ${server}`);
+        socket.close();
+        resolve(null);
+      };
+    });
+  }
 
-    if (!this.signalingSocket || this.signalingSocket.readyState !== WebSocket.OPEN) {
-      logger.warn('P2P: Aucun serveur de signaling disponible, mode local uniquement');
-      console.warn('P2P: No signaling server available, local mode only');
+  /** Installe les handlers sur un socket fraîchement ouvert et s'annonce. */
+  private attachSignalingSocket(socket: WebSocket, server: string): void {
+    // Fermer proprement l'éventuel socket précédent et son ping.
+    this.clearSignalingPing();
+    if (this.signalingSocket && this.signalingSocket !== socket) {
+      this.signalingSocket.onclose = null;
+      this.signalingSocket.close();
     }
+    this.signalingSocket = socket;
+    logger.info(`P2P: ✅ Connecté au serveur de signaling ${server}`);
+
+    this.announceToSignaling();
+
+    // Un seul ping périodique, mémorisé pour être nettoyé à la déconnexion.
+    this.signalingPingInterval = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'ping', peerId: this.myId }));
+      }
+    }, P2P_CONFIG.TIMEOUTS.HEARTBEAT_INTERVAL);
+
+    socket.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        switch (data.type) {
+          case 'peers_list':
+            logger.info(`P2P: Reçu liste de ${data.peers?.length || 0} pairs`);
+            data.peers?.forEach((peer: any) => {
+              if (typeof peer?.peerId === 'string' && !this.peers.has(peer.peerId)) {
+                this.connectToPeer(peer.peerId, peer.organism);
+              }
+            });
+            break;
+
+          case 'peer_left': {
+            logger.info(`P2P: Pair déconnecté: ${data.peerId}`);
+            const peer = this.peers.get(data.peerId);
+            if (peer) {
+              peer.connection.close();
+              this.peers.delete(data.peerId);
+              cryptoService.removePeerKey(data.peerId);
+              this.rateLimiter.forget(data.peerId);
+            }
+            break;
+          }
+
+          case 'pong':
+          case 'server_stats':
+          case 'peer_not_found':
+            break;
+
+          case 'server_shutdown':
+            logger.warn('P2P: Le serveur de signaling annonce son arrêt.');
+            break;
+
+          case 'error':
+            logger.error('P2P: Erreur serveur:', data.message);
+            break;
+
+          default:
+            this.handleSignalingMessage(data);
+        }
+      } catch (error) {
+        logger.error('P2P: Erreur parsing message:', error);
+      }
+    };
+
+    socket.onclose = () => {
+      logger.warn(`P2P: Déconnecté du serveur ${server}`);
+      this.clearSignalingPing();
+      if (this.signalingSocket === socket) this.signalingSocket = null;
+      this.scheduleReconnect();
+    };
+  }
+
+  /** S'annonce au serveur avec le profil public minimal (jamais ADN/traits). */
+  private announceToSignaling(): void {
+    if (this.signalingSocket?.readyState !== WebSocket.OPEN) return;
+    this.signalingSocket.send(JSON.stringify({
+      type: 'announce',
+      peerId: this.myId,
+      organism: sanitizeAnnounceProfile(this.myOrganism),
+      timestamp: Date.now(),
+    }));
+  }
+
+  private clearSignalingPing(): void {
+    if (this.signalingPingInterval) {
+      clearInterval(this.signalingPingInterval);
+      this.signalingPingInterval = null;
+    }
+  }
+
+  /** Reconnexion avec backoff exponentiel borné (5 s → 60 s) + jitter. */
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer) return;
+    const jitter = SecureRandom.random() * 1000;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connectToSignalingServer();
+    }, this.reconnectDelayMs + jitter);
+    this.reconnectDelayMs = Math.min(60000, this.reconnectDelayMs * 2);
   }
 
   /*
@@ -308,88 +360,45 @@ class P2PService {
   }
   */
 
-  private broadcastDiscovery(channel: string, data: any): void {
-    // Diffuser notre présence sur tous les canaux disponibles
-
-    // 1. BroadcastChannel local
-    if (this.broadcastChannel) {
-      this.broadcastChannel.postMessage({
-        type: 'discovery',
-        channel,
-        data
-      });
-    }
-
-    // 2. WebSocket si connecté
-    if (this.signalingSocket?.readyState === WebSocket.OPEN) {
-      this.signalingSocket.send(JSON.stringify({
-        type: 'discovery',
-        channel,
-        data
-      }));
-    }
-
-    // 3. localStorage comme fallback (polling)
-    const discoveries = JSON.parse(localStorage.getItem('symbiont_discoveries') || '[]');
-    discoveries.push({ ...data, timestamp: Date.now() });
-    // Garder seulement les 50 dernières découvertes
-    localStorage.setItem('symbiont_discoveries', JSON.stringify(discoveries.slice(-50)));
-  }
-
   private startDiscovery(): void {
-    // Annoncer notre présence régulièrement
+    // Annoncer notre présence régulièrement (cadence depuis la config, pas
+    // de valeur magique) et nettoyer les pairs muets.
     this.discoveryInterval = setInterval(() => {
       this.announcePresence();
-      this.checkForPeers();
       this.cleanupDisconnectedPeers();
-    }, 2000); // Toutes les 2 secondes pour une découverte plus rapide
+    }, P2P_CONFIG.TIMEOUTS.DISCOVERY_INTERVAL);
 
     // Annonce initiale immédiate
     this.announcePresence();
-
-    // Vérification immédiate aussi
-    setTimeout(() => this.checkForPeers(), 500);
   }
 
   private announcePresence(): void {
+    // Profil public minimal : l'ADN et les traits ne quittent le poste que
+    // par le canal pair-à-pair chiffré, jamais via le serveur de signaling.
     const announcement = {
       type: 'announce',
       peerId: this.myId,
-      organism: this.myOrganism,
+      organism: sanitizeAnnounceProfile(this.myOrganism),
       timestamp: Date.now()
     };
 
-    console.log('P2P: Annonce de présence, ID:', this.myId);
     logger.info('P2P: Announcing presence with ID:', this.myId);
 
-    // Diffuser sur tous les canaux
-    this.broadcastDiscovery('symbiont-network', announcement);
-
-    // Aussi annoncer via WebSocket si connecté
+    // Un envoi par canal, sans doublon.
+    this.broadcastChannel?.postMessage(announcement);
     if (this.signalingSocket?.readyState === WebSocket.OPEN) {
       this.signalingSocket.send(JSON.stringify(announcement));
     }
   }
 
-  private checkForPeers(): void {
-    // Vérifier les découvertes dans localStorage
-    const discoveries = JSON.parse(localStorage.getItem('symbiont_discoveries') || '[]');
-    const now = Date.now();
-
-    discoveries.forEach((discovery: any) => {
-      // Ignorer notre propre annonce et les annonces trop vieilles
-      if (discovery.peerId !== this.myId && (now - discovery.timestamp) < 30000) {
-        if (!this.peers.has(discovery.peerId)) {
-          // Nouveau pair découvert !
-          logger.info(`P2P: Nouveau pair découvert: ${discovery.peerId}`);
-          this.connectToPeer(discovery.peerId, discovery.organism);
-        }
-      }
-    });
-  }
-
   private handleSignalingMessage(message: any): void {
+    if (!message || typeof message.peerId !== 'string' || message.peerId.length === 0) return;
     if (message.peerId === this.myId) return; // Ignorer nos propres messages
+
+    // Contrôle d'adressage : le BroadcastChannel diffuse à TOUS les contextes
+    // locaux — sans ce filtre, chaque popup consommait les offres/réponses/ICE
+    // destinées aux autres et détruisait leurs connexions en cours.
+    if (typeof message.targetPeerId === 'string' && message.targetPeerId !== this.myId) return;
 
     switch (message.type) {
       case 'announce':
@@ -414,6 +423,14 @@ class P2PService {
   }
 
   private async connectToPeer(peerId: string, organismData: any): Promise<void> {
+    if (typeof peerId !== 'string' || peerId.length === 0 || peerId.length > 64) return;
+
+    // Borne dure sur le nombre de pairs (config, jamais appliquée avant).
+    if (this.peers.size >= P2P_CONFIG.LIMITS.MAX_PEERS) {
+      logger.warn(`P2P: MAX_PEERS atteint (${P2P_CONFIG.LIMITS.MAX_PEERS}), connexion refusée à ${peerId}`);
+      return;
+    }
+
     // Vérifier si une connexion existe déjà ou est en cours
     const existingPeer = this.peers.get(peerId);
     if (existingPeer) {
@@ -510,8 +527,7 @@ class P2PService {
     };
 
     dataChannel.onmessage = async (event) => {
-      const message = JSON.parse(event.data);
-      await this.handlePeerMessage(peerId, message);
+      await this.handlePeerMessage(peerId, event.data);
     };
 
     dataChannel.onclose = () => {
@@ -617,12 +633,12 @@ class P2PService {
       };
 
       dataChannel.onmessage = async (event) => {
-        const message = JSON.parse(event.data);
-        await this.handlePeerMessage(peerId, message);
+        await this.handlePeerMessage(peerId, event.data);
       };
     };
 
     await connection.setRemoteDescription(offer);
+    await this.flushPendingIceCandidates(peerId, connection);
     const answer = await connection.createAnswer();
     await connection.setLocalDescription(answer);
 
@@ -650,6 +666,7 @@ class P2PService {
 
     try {
       await peer.connection.setRemoteDescription(answer);
+      await this.flushPendingIceCandidates(peerId, peer.connection);
       logger.info(`P2P: Réponse traitée de ${peerId}`);
     } catch (error) {
       logger.error(`P2P: Erreur lors du traitement de la réponse de ${peerId}:`, error);
@@ -661,69 +678,142 @@ class P2PService {
 
   private async handleIceCandidate(peerId: string, candidate: RTCIceCandidateInit): Promise<void> {
     const peer = this.peers.get(peerId);
-    if (peer) {
+    if (!peer) return;
+
+    // Un candidat qui arrive avant setRemoteDescription faisait rejeter
+    // addIceCandidate (unhandled rejection) : on le met en attente.
+    if (!peer.connection.remoteDescription) {
+      const pending = this.pendingIceCandidates.get(peerId) ?? [];
+      pending.push(candidate);
+      this.pendingIceCandidates.set(peerId, pending.slice(-30));
+      return;
+    }
+
+    try {
       await peer.connection.addIceCandidate(candidate);
+    } catch (error) {
+      logger.warn(`P2P: Candidat ICE rejeté pour ${peerId}:`, error);
     }
   }
 
-  private async handlePeerMessage(peerId: string, message: P2PMessage): Promise<void> {
-    const peer = this.peers.get(peerId);
-    if (peer) {
-      peer.lastSeen = Date.now();
-
-      // Si le message est chiffré, le déchiffrer d'abord
-      if (message.encrypted && message.data && typeof message.data === 'string') {
-        try {
-          const decryptedData = await cryptoService.decryptMessage(message.data);
-          message.data = JSON.parse(decryptedData);
-          logger.info(`P2P: Message déchiffré de ${peerId}`);
-        } catch (error) {
-          logger.error('P2P: Erreur déchiffrement message:', error);
-          return;
-        }
+  /** Rejoue les candidats ICE arrivés avant la description distante. */
+  private async flushPendingIceCandidates(peerId: string, connection: RTCPeerConnection): Promise<void> {
+    const pending = this.pendingIceCandidates.get(peerId);
+    if (!pending?.length) return;
+    this.pendingIceCandidates.delete(peerId);
+    for (const candidate of pending) {
+      try {
+        await connection.addIceCandidate(candidate);
+      } catch (error) {
+        logger.warn(`P2P: Candidat ICE différé rejeté pour ${peerId}:`, error);
       }
+    }
+  }
 
-      switch (message.type) {
-        case 'key_exchange': {
-          // Stocker la clé publique du pair
-          const publicKey = message.data.publicKey;
-          if (publicKey) {
+  /**
+   * Point d'entrée de TOUT ce qui arrive d'un pair par le canal de données.
+   * `raw` est la trame brute (chaîne) : validation stricte, déchiffrement
+   * fail-closed, puis rate limiting AVANT de toucher l'état de l'organisme.
+   */
+  private async handlePeerMessage(peerId: string, raw: unknown): Promise<void> {
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+
+    let message = parsePeerMessage(typeof raw === 'string' ? raw : '');
+    if (!message) {
+      logger.warn(`P2P: Message invalide ignoré de ${peerId}`);
+      return;
+    }
+    peer.lastSeen = Date.now();
+
+    // Déchiffrement fail-closed : un message chiffré illisible est JETÉ
+    // (l'ancien code renvoyait le texte brut, masquant toute corruption).
+    if (message.encrypted && typeof message.data === 'string') {
+      let decrypted: string;
+      try {
+        decrypted = await cryptoService.decryptMessage(message.data);
+      } catch (error) {
+        logger.error('P2P: Erreur déchiffrement message:', error);
+        return;
+      }
+      let decryptedData: unknown;
+      try {
+        decryptedData = JSON.parse(decrypted);
+      } catch {
+        logger.warn(`P2P: Contenu déchiffré illisible de ${peerId}`);
+        return;
+      }
+      // Re-valider le message reconstruit : les bornes par type (taille du
+      // chat, etc.) s'appliquent au contenu en clair.
+      const revalidated = parsePeerMessage(
+        JSON.stringify({ ...message, data: decryptedData, encrypted: false }),
+      );
+      if (!revalidated) {
+        logger.warn(`P2P: Message déchiffré invalide de ${peerId}`);
+        return;
+      }
+      message = revalidated;
+    }
+
+    // L'expéditeur revendiqué doit être le pair du canal — pas d'usurpation.
+    if (message.from !== peerId) {
+      logger.warn(`P2P: from=${message.from} ≠ canal ${peerId}, message ignoré`);
+      return;
+    }
+
+    // Rate limiting par pair et par type : sans lui, un pair pouvait farmer
+    // notre XP (energy_share) ou pousser tous nos traits à 1 (mutation_exchange).
+    if (!this.rateLimiter.allow(peerId, message.type)) {
+      logger.warn(`P2P: Rate limit dépassé par ${peerId} pour ${message.type}`);
+      return;
+    }
+
+    switch (message.type) {
+      case 'key_exchange': {
+        const publicKey = (message.data as { publicKey?: unknown } | undefined)?.publicKey;
+        if (typeof publicKey === 'string' && publicKey.length > 0 && publicKey.length < 4096) {
+          try {
             await cryptoService.importPeerPublicKey(peerId, publicKey);
             peer.publicKey = publicKey;
             peer.hasEncryption = true;
             logger.info(`P2P: Clé publique reçue de ${peerId}, chiffrement E2E activé 🔐`);
+          } catch {
+            logger.warn(`P2P: Clé publique invalide de ${peerId}, chiffrement non activé`);
           }
-          break;
         }
-
-        case 'organism_update':
-          peer.organism = message.data;
-          break;
-
-        case 'energy_share':
-          await this.handleEnergyShare(peerId, message.data);
-          break;
-
-        case 'consciousness_sync':
-          await this.handleConsciousnessSync(peerId);
-          break;
-
-        case 'mutation_exchange':
-          this.handleMutationExchange(peerId);
-          break;
-
-        case 'chat':
-          this.handleChatMessage(peerId, message.data);
-          break;
+        break;
       }
 
-      // Notifier les handlers enregistrés
-      this.messageHandlers.forEach(handler => handler(message));
+      case 'organism_update':
+        if (typeof message.data === 'object' && message.data !== null) {
+          peer.organism = message.data as P2PPeer['organism'];
+        }
+        break;
+
+      case 'energy_share':
+        await this.handleEnergyShare(peerId, message.data);
+        break;
+
+      case 'consciousness_sync':
+        await this.handleConsciousnessSync(peerId);
+        break;
+
+      case 'mutation_exchange':
+        this.handleMutationExchange(peerId);
+        break;
+
+      case 'chat':
+        this.handleChatMessage(peerId, message.data as { text: string });
+        break;
     }
+
+    // Notifier les handlers enregistrés
+    this.messageHandlers.forEach(handler => handler(message as P2PMessage));
   }
 
-  private async handleEnergyShare(peerId: string, data: any): Promise<void> {
-    const amount = data.amount || 0.1;
+  private async handleEnergyShare(peerId: string, data: unknown): Promise<void> {
+    // Montant borné [0, 0.5] : la valeur vient d'un pair distant non fiable.
+    const amount = clampShareAmount((data as { amount?: unknown } | undefined)?.amount);
     const state = organismStateManager.getState();
     await organismStateManager.updateState({
       energy: Math.min(100, state.energy + amount * 100),
@@ -738,7 +828,9 @@ class P2PService {
   private async handleConsciousnessSync(peerId: string): Promise<void> {
     const peer = this.peers.get(peerId);
     if (peer && peer.organism) {
-      const avg = (this.myOrganism.consciousness + peer.organism.consciousness) / 2;
+      // Valeur distante bornée [0,1] : un pair envoyant 1e9 maximisait notre conscience.
+      const remote = clampConsciousness(peer.organism.consciousness);
+      const avg = (clampConsciousness(this.myOrganism.consciousness) + remote) / 2;
       const state = organismStateManager.getState();
       await organismStateManager.updateState({
         consciousness: Math.max(0, Math.min(100, avg * 100)),
@@ -776,7 +868,8 @@ class P2PService {
   }
 
   private sendSignalingMessage(message: any): void {
-    // Envoyer via tous les canaux disponibles
+    // Envoyer via les canaux disponibles. (Le fallback localStorage a été
+    // retiré : écrit par tous, lu par personne.)
 
     // WebSocket prioritaire pour signaling WebRTC
     if (this.signalingSocket?.readyState === WebSocket.OPEN) {
@@ -788,42 +881,34 @@ class P2PService {
     if (this.broadcastChannel) {
       this.broadcastChannel.postMessage(message);
     }
-
-    // localStorage comme fallback
-    const signals = JSON.parse(localStorage.getItem('symbiont_signals') || '[]');
-    signals.push({ ...message, timestamp: Date.now() });
-    localStorage.setItem('symbiont_signals', JSON.stringify(signals.slice(-100)));
   }
 
   private async sendToPeer(peerId: string, message: P2PMessage): Promise<void> {
     const peer = this.peers.get(peerId);
-    if (peer && peer.dataChannel && peer.dataChannel.readyState === 'open') {
-      // Si le pair a une clé publique et le message n'est pas un échange de clé, chiffrer
-      if (peer.hasEncryption && message.type !== 'key_exchange' && cryptoService.hasPeerKey(peerId)) {
-        try {
-          // Chiffrer les données sensibles
-          const dataString = JSON.stringify(message.data);
-          const encryptedData = await cryptoService.encryptForPeer(peerId, dataString);
+    if (!peer || !peer.dataChannel || peer.dataChannel.readyState !== 'open') return;
 
-          // Envoyer le message avec données chiffrées
-          const encryptedMessage = {
-            ...message,
-            data: encryptedData,
-            encrypted: true
-          };
-
-          peer.dataChannel.send(JSON.stringify(encryptedMessage));
-          logger.info(`P2P: Message chiffré envoyé à ${peerId} 🔐`);
-        } catch (error) {
-          logger.error('P2P: Erreur chiffrement message:', error);
-          // Fallback: envoyer en clair si erreur
-          peer.dataChannel.send(JSON.stringify(message));
-        }
-      } else {
-        // Envoyer en clair (pas de clé ou échange de clé)
-        peer.dataChannel.send(JSON.stringify(message));
+    let frame: string;
+    if (peer.hasEncryption && message.type !== 'key_exchange' && cryptoService.hasPeerKey(peerId)) {
+      // Fail-closed : si le chiffrement échoue, on N'ENVOIE PAS. L'ancien
+      // repli « en clair si erreur » transformait chaque incident crypto en
+      // fuite de données (et RSA seul échouait dès 190 octets).
+      try {
+        const encryptedData = await cryptoService.encryptForPeer(peerId, JSON.stringify(message.data));
+        frame = JSON.stringify({ ...message, data: encryptedData, encrypted: true });
+        logger.info(`P2P: Message chiffré envoyé à ${peerId} 🔐`);
+      } catch (error) {
+        logger.error(`P2P: Chiffrement échoué pour ${peerId}, message NON envoyé:`, error);
+        return;
       }
+    } else {
+      frame = JSON.stringify(message);
     }
+
+    if (frame.length > P2P_CONFIG.LIMITS.MAX_MESSAGE_SIZE) {
+      logger.warn(`P2P: Message trop volumineux pour ${peerId} (${frame.length} o), non envoyé`);
+      return;
+    }
+    peer.dataChannel.send(frame);
   }
 
   private saveOrganism(): void {
@@ -832,14 +917,23 @@ class P2PService {
 
   private cleanupDisconnectedPeers(): void {
     const now = Date.now();
-    const timeout = 30000; // 30 secondes
+    const timeout = P2P_CONFIG.TIMEOUTS.PEER_TIMEOUT;
 
     this.peers.forEach((peer, peerId) => {
+      // Un canal DTLS ouvert prouve que le pair est là même s'il est
+      // silencieux : sans ce rafraîchissement, tout pair calme était tué
+      // toutes les 30 s puis reconnecté (churn permanent).
+      if (peer.dataChannel?.readyState === 'open') {
+        peer.lastSeen = now;
+        return;
+      }
       if (now - peer.lastSeen > timeout) {
         logger.info(`P2P: Déconnexion du pair inactif ${peerId}`);
 
-        // Nettoyer la clé de chiffrement
+        // Nettoyer la clé de chiffrement et l'état associé
         cryptoService.removePeerKey(peerId);
+        this.rateLimiter.forget(peerId);
+        this.pendingIceCandidates.delete(peerId);
 
         peer.connection.close();
         if (peer.dataChannel) {
@@ -888,9 +982,17 @@ class P2PService {
     await Promise.all(promises);
   }
 
-  onMessage(handler: (msg: P2PMessage) => void): void {
+  /**
+   * Abonne un handler aux messages P2P. Retourne la fonction de
+   * désinscription — les composants React DOIVENT l'appeler au démontage,
+   * sinon les handlers s'accumulent pour toute la vie du popup.
+   */
+  onMessage(handler: (msg: P2PMessage) => void): () => void {
     const id = generateSecureUUID();
     this.messageHandlers.set(id, handler);
+    return () => {
+      this.messageHandlers.delete(id);
+    };
   }
 
   async shareEnergy(peerId: string, amount: number = 0.1): Promise<void> {
@@ -952,6 +1054,13 @@ class P2PService {
     if (this.discoveryInterval) {
       clearInterval(this.discoveryInterval);
     }
+    this.clearSignalingPing();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.pendingIceCandidates.clear();
+    this.messageHandlers.clear();
 
     this.peers.forEach((peer, peerId) => {
       // Nettoyer les clés de chiffrement

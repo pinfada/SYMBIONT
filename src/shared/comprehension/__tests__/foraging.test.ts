@@ -113,9 +113,23 @@ describe('deriveForagingTargets', () => {
     expect(targets[0].weight).toBe(1); // seule la graine contestée compte
   });
 
-  it('falls back gracefully to [] on garbage JSON', async () => {
+  it('falls back gracefully to [] when the output contains no question', async () => {
     const engine = cannedEngine('désolé je ne sais pas répondre en JSON');
     expect(await deriveForagingTargets(engine, seeds, { curiosity: 1 })).toEqual([]);
+  });
+
+  it('recovers questions from a plain-text list emitted by a small model', async () => {
+    const engine = cannedEngine(
+      '1. Pourquoi cette croyance semble-t-elle fragile ?\n' +
+        '- Quelles sources permettraient de la vérifier ?\n' +
+        'Conclusion sans question',
+    );
+    const targets = await deriveForagingTargets(engine, seeds, { curiosity: 1 });
+
+    expect(targets.map((target) => target.question)).toEqual([
+      'Pourquoi cette croyance semble-t-elle fragile ?',
+      'Quelles sources permettraient de la vérifier ?',
+    ]);
   });
 
   it('curiosity scales the number of targets (higher ≥ lower)', async () => {

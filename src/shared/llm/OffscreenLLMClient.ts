@@ -45,9 +45,15 @@ export class OffscreenLLMClient {
   private modelId: string | null = null;
   private ensured = false;
   private readonly defaultTimeout: number;
+  private readonly ensureImpl: (() => Promise<void>) | undefined;
 
-  constructor(opts?: { timeoutMs?: number }) {
+  constructor(opts?: { timeoutMs?: number; ensure?: () => Promise<void> }) {
     this.defaultTimeout = opts?.timeoutMs ?? 120000;
+    // Depuis le service worker, ENSURE_OFFSCREEN_LLM ne peut pas transiter par
+    // chrome.runtime.sendMessage (Chrome ne délivre jamais un message runtime
+    // à son propre contexte émetteur). Le SW injecte alors directement
+    // ensureOffscreenForLLM ici.
+    this.ensureImpl = opts?.ensure;
   }
 
   getStatus(): string {
@@ -81,6 +87,11 @@ export class OffscreenLLMClient {
 
   /** Demande au service worker de garantir le document offscreen. */
   async ensure(): Promise<void> {
+    if (this.ensureImpl) {
+      await this.ensureImpl();
+      this.ensured = true;
+      return;
+    }
     const rt = getRuntime();
     if (!rt) throw new Error('Runtime extension indisponible (contexte hors-popup ?).');
     const response = rt.sendMessage({ type: ENSURE_OFFSCREEN_LLM });
@@ -142,7 +153,9 @@ export class OffscreenLLMClient {
 
       rt.onMessage.addListener(listener);
       try {
-        void rt.sendMessage(full);
+        // .catch : si aucun contexte n'écoute, la promesse rejette de façon
+        // asynchrone (unhandled rejection sinon) ; le timer gère l'échec.
+        Promise.resolve(rt.sendMessage(full)).catch(() => {});
       } catch (e) {
         clearTimeout(timer);
         rt.onMessage.removeListener(listener);

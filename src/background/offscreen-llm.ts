@@ -70,7 +70,9 @@ export function installOffscreenLLM(
 async function handleRequest(req: LLMRequest, engine: EngineLike, getEmbedder: GetEmbedder): Promise<void> {
   const reply = (r: LLMResponse) => {
     try {
-      void chrome.runtime.sendMessage(r);
+      // .catch : le popup peut se fermer en pleine génération ; chaque token
+      // envoyé rejetterait alors en unhandled rejection.
+      Promise.resolve(chrome.runtime.sendMessage(r)).catch(() => {});
     } catch (error) {
       logger.warn('offscreen-llm: envoi réponse échoué', error as Error);
     }

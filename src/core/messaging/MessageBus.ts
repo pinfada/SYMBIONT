@@ -49,7 +49,10 @@ function isInvitationResult(obj: unknown): obj is InvitationResult {
 function validatePayload(type: MessageType, payload: any): boolean {
   switch (type) {
     case MessageType.ORGANISM_UPDATE:
-      return isOrganismState(payload);
+      // Deux formes légitimes : l'état nu, ou l'enveloppe {state, mutations}
+      // qu'envoie le background (et qu'attendent useOrganism & co).
+      return isOrganismState(payload) ||
+        (typeof payload === 'object' && payload !== null && isOrganismState((payload as any).state));
     case MessageType.ORGANISM_MUTATE:
       return isOrganismMutation(payload);
     case MessageType.PAGE_VISIT:
@@ -175,10 +178,14 @@ export class MessageBus {
       logger.warn('[MessageBus] Chrome runtime non disponible - mode test/développement');
       return;
     }
-    chrome.runtime.onMessage.addListener((message: Message, sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener((message: Message) => {
       if (this.shouldProcessMessage(message)) {
         this.enqueueMessage(message);
-        sendResponse({ received: true });
+        // Surtout ne PAS appeler sendResponse ici : le premier sendResponse
+        // gagne dans Chrome, et ce bus écoutant TOUS les messages, il volait
+        // la réponse aux handlers dédiés (ex. CALIBRATE_DOM_RESONANCE dans le
+        // content script) — le popup recevait {received:true} au lieu du vrai
+        // résultat. Ce bus est un canal de diffusion, pas un répondeur.
       }
       return false;
     });

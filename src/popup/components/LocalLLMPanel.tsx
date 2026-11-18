@@ -116,6 +116,7 @@ const LocalLLMPanel: React.FC = () => {
   const [digesting, setDigesting] = useState(false);
   const [foragingTargets, setForagingTargets] = useState<ForagingTarget[]>([]);
   const [foraging, setForaging] = useState(false);
+  const [foragingFeedback, setForagingFeedback] = useState<string | null>(null);
   const [agencyVerdict, setAgencyVerdict] = useState<AgencyVerdict | null>(null);
   const [learnedPages, setLearnedPages] = useState(0);
   const [knowledgeSize, setKnowledgeSize] = useState(0);
@@ -459,19 +460,26 @@ const LocalLLMPanel: React.FC = () => {
     if (!engine || !engine.isReady() || foraging) return;
     setForaging(true);
     setError(null);
+    setForagingFeedback(null);
     try {
       const model = await knowledgeRef.current.load();
       const recent = await journalRef.current.load();
       const seeds = selectForagingSeeds(model, recent);
       if (seeds.length === 0) {
         setForagingTargets([]);
-        setError("Pas encore assez de matière pour chercher — digère quelques pages d'abord.");
+        setForagingFeedback("Pas encore assez de matière pour chercher — digère quelques pages d'abord.");
         return;
       }
-      setForagingTargets(await deriveForagingTargets(engine, seeds, { curiosity: 0.6 }));
+      const targets = await deriveForagingTargets(engine, seeds, { curiosity: 0.6 });
+      setForagingTargets(targets);
+      if (targets.length === 0) {
+        setForagingFeedback(
+          "Qwen n'a pas produit de question exploitable. Réessaie ou digère une autre page pour enrichir les croyances.",
+        );
+      }
     } catch (e) {
       logger.error('LocalLLMPanel: fourrage échoué', e as Error);
-      setError('Le fourrage a échoué.');
+      setForagingFeedback('La recherche de curiosité a échoué. Réessaie dans un instant.');
     } finally {
       setForaging(false);
     }
@@ -770,6 +778,11 @@ const LocalLLMPanel: React.FC = () => {
       >
         {foraging ? 'Recherche…' : '🔎 Ce que je cherche à comprendre'}
       </button>
+      {foragingFeedback && (
+        <div style={{ color: C.dim, fontSize: 12, margin: '-2px 0 8px', lineHeight: 1.4 }} role="status">
+          {foragingFeedback}
+        </div>
+      )}
       {foragingTargets.length > 0 && (
         <div style={{ ...s.card, padding: 12, marginBottom: 8 }}>
           <div style={{ color: C.dim, fontSize: 12, marginBottom: 8 }}>Ton organisme est curieux de :</div>

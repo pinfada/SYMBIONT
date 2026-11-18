@@ -18,15 +18,22 @@ function verifyClient(info) {
 
   // En production sur Render, accepter les connexions sécurisées
   if (IS_PRODUCTION) {
+    // Une origine ABSENTE est refusée : les extensions envoient toujours
+    // chrome-extension://… ; sans origine c'est un client hors navigateur
+    // (wscat, script) — l'ancien code les laissait tous passer.
+    if (!origin) {
+      console.log('❌ Connexion sans origine refusée');
+      return false;
+    }
     // Accepter les extensions Chrome et les domaines autorisés
     const isAllowed = ALLOWED_ORIGINS.some(allowed => {
       if (allowed === 'chrome-extension://') {
-        return origin?.startsWith('chrome-extension://');
+        return origin.startsWith('chrome-extension://');
       }
       return origin === allowed;
     });
 
-    if (!isAllowed && origin) {
+    if (!isAllowed) {
       console.log(`❌ Origine refusée: ${origin}`);
       return false;
     }
@@ -82,6 +89,9 @@ if (IS_PRODUCTION) {
 const wss = new WebSocket.Server({
   server,
   verifyClient: IS_PRODUCTION ? verifyClient : undefined,
+  // Borne dure appliquée par ws AVANT décompression/parsing : sans elle, un
+  // message compressé pouvait se déplier bien au-delà de la limite applicative.
+  maxPayload: 64 * 1024,
   perMessageDeflate: {
     zlibDeflateOptions: {
       chunkSize: 1024,
@@ -132,28 +142,35 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (message) => {
     try {
-      const data = JSON.parse(message.toString());
-
-      // Limiter la taille des messages (protection DoS)
+      // Taille vérifiée AVANT le parsing (l'ancien ordre parsait d'abord,
+      // annulant la protection). maxPayload protège déjà au niveau trame.
       if (message.length > 65536) { // 64KB max
         console.warn(`⚠️ Message trop large de ${peerId}: ${message.length} bytes`);
         return;
       }
+      const data = JSON.parse(message.toString());
 
       switch(data.type) {
-        case 'announce':
-          // Un pair s'annonce au réseau
-          peerId = data.peerId;
-
-          // Vérifier l'unicité du peerId
-          if (peers.has(peerId)) {
-            const existingPeer = peers.get(peerId);
-            if (existingPeer.ws !== ws) {
-              // Fermer l'ancienne connexion si elle existe
-              existingPeer.ws.close();
-            }
+        case 'announce': {
+          // Un pair s'annonce au réseau. peerId contrôlé par le client :
+          // format borné, et interdiction de voler un id déjà tenu par une
+          // connexion vivante (l'ancien code FERMAIT la connexion existante,
+          // offrant une primitive de déconnexion ciblée + usurpation).
+          const claimedId = data.peerId;
+          if (typeof claimedId !== 'string' || claimedId.length === 0 || claimedId.length > 64) {
+            ws.send(JSON.stringify({ type: 'error', message: 'Invalid peerId' }));
+            return;
           }
 
+          const existingPeer = peers.get(claimedId);
+          if (existingPeer && existingPeer.ws !== ws &&
+              existingPeer.ws.readyState === WebSocket.OPEN) {
+            console.warn(`⚠️ peerId déjà utilisé, annonce refusée: ${claimedId}`);
+            ws.send(JSON.stringify({ type: 'error', message: 'peerId already in use' }));
+            return;
+          }
+
+          peerId = claimedId;
           peers.set(peerId, {
             ws: ws,
             organism: data.organism,
@@ -164,12 +181,8 @@ wss.on('connection', (ws, req) => {
 
           stats.peersConnected = peers.size;
 
+          // Ne pas journaliser le contenu de l'organisme (données du pair).
           console.log(`📢 Pair annoncé: ${peerId}`);
-          if (data.organism) {
-            console.log(`   Nom: ${data.organism.name || 'Sans nom'}`);
-            console.log(`   Génération: ${data.organism.generation || 0}`);
-            console.log(`   Conscience: ${Math.round((data.organism.consciousness || 0) * 100)}%`);
-          }
 
           // Notifier tous les autres pairs
           broadcastToPeers(data, peerId);
@@ -177,6 +190,7 @@ wss.on('connection', (ws, req) => {
           // Envoyer la liste des pairs existants au nouveau
           sendPeersList(ws, peerId);
           break;
+        }
 
         case 'discovery':
           // Diffuser la découverte aux autres
@@ -189,11 +203,16 @@ wss.on('connection', (ws, req) => {
         case 'offer':
         case 'answer':
         case 'ice-candidate':
-          // Relayer les messages de signaling WebRTC
+          // Relayer les messages de signaling WebRTC — uniquement pour les
+          // pairs annoncés (sinon relais anonyme avec sourcePeerId null).
+          if (!peerId) return;
           const targetPeer = peers.get(data.targetPeerId);
           if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
             targetPeer.ws.send(JSON.stringify({
               ...data,
+              // peerId forcé à l'identité annoncée sur CETTE connexion : un
+              // pair ne peut pas signer ses offres du nom d'un autre.
+              peerId: peerId,
               sourcePeerId: peerId
             }));
             console.log(`↔️ Relais ${data.type}: ${peerId} → ${data.targetPeerId}`);
