@@ -39,9 +39,11 @@ export function statementFamily(text: string): StatementKey | undefined {
   return undefined;
 }
 
+const neutralReassurance = (text: string): boolean => /^(?:paiement securise|transaction securisee|produit certifie|achats solidaires|aide et contact|emballage soigne pour vos commandes|100% made in normandie|emballages recyclables)[.!]?$/.test(clean(text));
+
 export function independentStatements(element: Element, read: (element: Element) => string): boolean {
   if (element.querySelectorAll('*').length > 100) return true;
-  const count = (node: Element): number => Math.max(statementStart(read(node)) ? 1 : 0,
+  const count = (node: Element): number => Math.max(statementStart(read(node)) || neutralReassurance(read(node)) ? 1 : 0,
     Array.from(node.children).reduce((sum, child) => sum + count(child), 0));
   return count(element) > 1;
 }
@@ -52,7 +54,7 @@ export function unknownFollowing(element: Element, read: (element: Element) => s
   if (!next || next.matches('button,[role="button"],h1,h2,h3,form') || next.querySelector('button,[role="button"],input,select')) return false;
   const text = read(next);
   return !!text && !statementStart(text) &&
-    !/^(?:paiement securise|transaction securisee|produit certifie|achats solidaires|aide et contact|emballage soigne pour vos commandes)[.!]?$/.test(clean(text)) &&
+    !neutralReassurance(text) &&
     !/^(?:annulation|cancellation|frais|total|prix|en stock|disponibilite|rupture de stock)\b/.test(clean(text)) &&
     !/^\d+(?:[.,]\d{1,2})?\s*(?:€|EUR)(?: TTC)?$/.test(text);
 }
@@ -94,5 +96,14 @@ export function shopStatements(root: ParentNode, scope: Element, contexts: Eleme
   // Refuse oversized areas altogether, never salvage a truncated condition.
   if (outer.length > 12 || outer.reduce((sum, strip) => sum + strip.querySelectorAll('*').length, 0) > 800) return [];
   for (const strip of outer) walk(strip);
+  // Product reassurance may be a sibling of the title/actions wrapper. Only
+  // the same explicit product container with one H1 and one offer may own it.
+  const product = scope.closest('.product-info-main');
+  if (product && product.querySelectorAll('h1').length === 1 && scope.contains(product.querySelector('h1')) &&
+      !contexts.some(other => other !== scope && product.contains(other))) {
+    for (const strip of Array.from(product.querySelectorAll('.jy_product_reassurance,.product-reassurance'))) {
+      if (!scope.contains(strip) && !strip.querySelector('button,[role="button"],input,select') && strip.querySelectorAll('*').length <= 100) walk(strip);
+    }
+  }
   return statements;
 }

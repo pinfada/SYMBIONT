@@ -1,5 +1,5 @@
 /** Pure, conservative extraction shared by the content entry and inert popup parsing. */
-export type Measures = Partial<Record<'price'|'crossedPrice'|'timer'|'stock'|'terms'|'fees'|'product'|'shippingOffer'|'deliveryTime'|'returns', string>>;
+export type Measures = Partial<Record<'price'|'crossedPrice'|'timer'|'stock'|'terms'|'fees'|'product'|'shippingOffer'|'deliveryTime'|'returns'|'shippingConflict', string>>;
 
 const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim();
 const fold = (text: string): string => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -61,8 +61,10 @@ export function isSensitiveDocument(root: ParentNode): boolean {
   });
 }
 
-const excluded = 'input,textarea,select,option,script,style,noscript,template,svg,iframe,[contenteditable]:not([contenteditable="false"]),[hidden],[aria-hidden="true"]';
+const excluded = '.et_pb_toggle_close .et_pb_toggle_content,input,textarea,select,option,script,style,noscript,template,svg,iframe,[contenteditable]:not([contenteditable="false"]),[hidden],[aria-hidden="true"]';
 function ignored(element: Element): boolean {
+  const closedDetails = element.closest('details:not([open])');
+  if (closedDetails && !closedDetails.querySelector('summary')?.contains(element)) return true;
   if (element.closest(excluded)) return true;
   for (let current: Element | null = element; current; current = current.parentElement) {
     if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(current.getAttribute('style') || '')) return true;
@@ -75,11 +77,11 @@ function ignored(element: Element): boolean {
   }
   return false;
 }
-function textOf(element: Element, cache?: Map<Element, string>): string {
+function textOf(element: Element, cache?: Map<Element, string>, nonCurrent?: Set<Element>): string {
   const cached = cache?.get(element);
   if (cached !== undefined) return cached;
-  if (ignored(element)) { cache?.set(element, ''); return ''; }
-  const text = normalize(Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? textOf(node as Element, cache) : '').join(' '));
+  if (nonCurrent?.has(element) || ignored(element)) { cache?.set(element, ''); return ''; }
+  const text = normalize(Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? textOf(node as Element, cache, nonCurrent) : '').join(' '));
   cache?.set(element, text);
   return text;
 }
@@ -265,7 +267,15 @@ export function extractMeasures(root: ParentNode, selectedControl?: Element): Me
 
 function extractScope(root: ParentNode, scope: Element | null | undefined, contexts: Element[], contextual: boolean, heading?: Element, replayName?: string): Measures {
   const textCache = new Map<Element, string>();
-  const readText = (element: Element) => textOf(element, textCache);
+  // Two independent old-price annotations exclude a current-price candidate;
+  // they do not prove CSS visibility or justify recording a crossed price.
+  // This replay exception requires the original identity, unique H1 and one
+  // independently identified Product/Offer, never equality to the old amount.
+  const identity = replayName && scope && heading && scope.contains(heading) &&
+    sameProductName(productName(textOf(heading)), replayName) ? globalProduct(root) : undefined;
+  const nonCurrent = new Set<Element>(identity && !identity.ambiguous && sameProductName(identity.measures.product, replayName!)
+    ? Array.from(scope!.querySelectorAll('.product-price--old.text-decoration-line-through')) : []);
+  const readText = (element: Element) => textOf(element, textCache, nonCurrent);
   const metadata = structured(contextual ? scope! : root);
   const result = { ...metadata.measures };
   if (!scope) return metadata.ambiguous ? {} : result;
@@ -274,9 +284,33 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   let hasTotal = false, invalidPrice = false;
   const lines: string[] = [];
   const statements: string[] = [];
+  // Some delivery accordions place their complete port statement after a BR,
+  // following unrelated logistics prose. Keep only a complete final line;
+  // a trailing qualifier cancels it rather than being silently dropped.
+  const finalLine = (element: Element): string => {
+    const parts = [''];
+    const visit = (node: Element): void => {
+      if (ignored(node)) return;
+      if (node.matches('br')) { parts.push(''); return; }
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 3) parts[parts.length - 1] += child.textContent || '';
+        else if (child.nodeType === 1) visit(child as Element);
+      }
+    };
+    visit(element);
+    // Only the observed neutral logistics prefix is separable. An unknown
+    // preceding sentence may restrict eligibility and must not be discarded.
+    const prefix = normalize(parts.slice(0, -1).join(' '));
+    if (prefix !== 'Pour des questions logistiques, votre commande peut être livrée en plusieurs colis.') return '';
+    return normalize(parts[parts.length - 1]!);
+  };
   const walk = (element: Element, policiesBlocked = false): void => {
-    if (ignored(element) || element.matches('button,a,[role="button"],aside') || otherContexts.includes(element)) return;
+    if (nonCurrent.has(element) || ignored(element) || element.matches('button,a,[role="button"],aside') || otherContexts.includes(element)) return;
     const whole = readText(element);
+    if (!policiesBlocked && !statementStart(whole) && element.matches('p') && element.querySelector('br')) {
+      const tail = finalLine(element);
+      if (statementStart(tail)) statements.push(unknownFollowing(element, readText) ? tail + ' [qualification inconnue]' : tail);
+    }
     if (statementStart(whole) && !element.querySelector('button,[role="button"],h1,h2,input,select') &&
         !independentStatements(element, readText)) {
       const complete = unknownFollowing(element, readText) ? statementText(whole) + ' [qualification inconnue]' : statementText(whole);
@@ -367,6 +401,8 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   if (price && !result.price) result.price = price;
   if (result.price) {
     statements.push(...shopStatements(root, scope, contexts, readText));
+    const shipping = statements.filter(line => statementKey(line) === 'shippingOffer' && !personal.test(fold(line)));
+    if (new Set(shipping).size > 1) result.shippingConflict = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
     for (const key of ['shippingOffer', 'deliveryTime', 'returns'] as const) {
       const values = statements.filter(line => statementFamily(line) === key);
       const value = values.every(line => !personal.test(fold(line)) && statementKey(line) === key) ? unique(values) : undefined;
@@ -419,7 +455,7 @@ export function extractMeasuresForReplay(root: ParentNode, original: Measures): 
   for (const scope of contexts) {
     if (Array.from(controlContexts.values()).filter(value => value === scope).length !== 1) continue;
     const measures = extractScope(root, scope, contexts, true, heading, name);
-    if (sameProductName(measures.product, name) && Object.keys(measures).some(key => key !== 'product')) matches.push({ ...measures, product: name });
+    if (sameProductName(measures.product, name) && Object.keys(measures).some(key => key !== 'product' && key !== 'shippingConflict')) matches.push({ ...measures, product: name });
   }
   return matches.length === 1 ? matches[0]! : {};
 }
