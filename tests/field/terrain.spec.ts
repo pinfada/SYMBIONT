@@ -1,0 +1,168 @@
+import { chromium, expect, test, type BrowserContext, type Page, type Worker } from '@playwright/test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { openShop } from './shop';
+
+async function openProfile(dir: string, netLog: string) {
+  const extension = path.resolve(process.env.FIELD_EXTENSION_DIR || 'dist');
+  return chromium.launchPersistentContext(dir, {
+    executablePath: process.env.CHROMIUM_PATH,
+    channel: 'chromium',
+    headless: false,
+    args: [
+      '--load-extension=' + extension, '--disable-extensions-except=' + extension,
+      '--disable-gpu', '--disable-software-rasterizer', '--disable-webgpu', '--disable-background-networking',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+      '--log-net-log=' + netLog,
+    ],
+  });
+}
+
+// Le vrai popup n'est pas un onglet Playwright. CDP actionne le bouton de la
+// barre Chrome, puis le bouton de consentement du popup effectivement affiché.
+async function enableShop(context: BrowserContext, worker: Worker, tab: Page) {
+  const id = new URL(worker.url()).host;
+  const browser = await context.browser()!.newBrowserCDPSession();
+  try {
+    const manager = await context.newPage();
+    try {
+      await manager.goto('chrome://extensions/shortcuts');
+      await manager.evaluate(async extensionId => {
+        await (chrome as any).developerPrivate.updateExtensionCommand({
+          extensionId, commandName: '_execute_action', keybinding: 'Alt+Shift+Y',
+        });
+      }, id);
+    } finally { await manager.close(); }
+    await tab.bringToFront();
+    execFileSync('python3', ['tests/field/chrome-display.py', '--open-action']);
+    const popupUrl = 'chrome-extension://' + id + '/popup.html';
+    const findPopup = async () => (await browser.send('Target.getTargets')).targetInfos.find(t => t.url === popupUrl);
+    await expect.poll(findPopup).toBeTruthy();
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId: (await findPopup())!.targetId });
+    let count = 0;
+    async function evaluate(expression: string, userGesture = false) {
+      const command = ++count;
+      const response = new Promise<any>(resolve => {
+        function receive(event: { sessionId: string; message: string }) {
+          const message = JSON.parse(event.message);
+          if (event.sessionId === sessionId && message.id === command) {
+            browser.off('Target.receivedMessageFromTarget', receive);
+            resolve(message.result?.result?.value);
+          }
+        }
+        browser.on('Target.receivedMessageFromTarget', receive);
+      });
+      await browser.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({
+        id: command, method: 'Runtime.evaluate', params: { expression, userGesture, returnByValue: true },
+      }) });
+      return response;
+    }
+    await expect.poll(() => evaluate("document.querySelector('#enable-site:not(:disabled)')?.getClientRects().length")).toBeTruthy();
+    await evaluate("document.querySelector('#enable-site').click()", true);
+    // Selon la version de Chromium, le popup se ferme ou reste ouvert derrière
+    // la boîte native. Le registre doit activer la boutique dans les deux cas.
+    await new Promise(resolve => setTimeout(resolve, 750));
+    execFileSync('python3', ['tests/field/chrome-display.py', '--confirm-permission']);
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.scripting.getRegisteredContentScripts()).length)).toBe(1);
+  } finally { await browser.detach(); }
+}
+
+async function openNotebook(context: BrowserContext, worker: Worker) {
+  const waiting = context.waitForEvent('page');
+  await worker.evaluate(async () => {
+    await chrome.tabs.create({ active: false, url: chrome.runtime.getManifest().action!.default_popup! });
+  });
+  const popup = await waiting;
+  await popup.waitForLoadState();
+  return popup;
+}
+
+async function inShop(run: (context: BrowserContext, worker: Worker, tab: Page, shop: Awaited<ReturnType<typeof openShop>>) => Promise<void>) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'symbiont-terrain-'));
+  const netLog = path.join(dir, 'reseau.json');
+  const shop = await openShop();
+  const context = await openProfile(dir, netLog);
+  try {
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+    const tab = context.pages()[0];
+    await run(context, worker, tab, shop);
+    await context.close();
+    const log = JSON.parse(await readFile(netLog, 'utf8'));
+    const network = log.events.map((e: any) => e.params).filter(Boolean);
+    // Inclut aussi les tentatives bloquées avant d'atteindre un serveur.
+    const extensionOrigin = worker.url().split('/').slice(0, 3).join('/');
+    const fromExtension = network.filter((p: any) =>
+      /^(https?|wss?):/.test(p.url || '') && (JSON.stringify(p).includes(extensionOrigin) || p.initiator === shop.origin)
+        && !p.url.startsWith(shop.origin + '/'));
+    expect(fromExtension).toEqual([]);
+    const datagrams = log.events.filter((e: any) => e.type === log.constants.logEventTypes.UDP_BYTES_SENT);
+    expect(datagrams).toEqual([]);
+    expect(JSON.stringify(network)).not.toMatch(/symbiont-ytla\.onrender\.com|stun[0-9]*\.l\.google\.com/);
+  } finally {
+    await context.close();
+    await shop.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('dix visites silencieuses, carnet ouvert, boutique autorisée', async () => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/lecture/1');
+    await enableShop(context, worker, tab);
+    const popup = await openNotebook(context, worker);
+    const requests: string[] = [];
+    context.on('request', r => { if (/^https?:/.test(r.url())) requests.push(r.method() + ' ' + r.url()); });
+    for (let n = 2; n <= 10; n++) await tab.goto(shop.origin + '/lecture/' + n);
+    // L’ancien contrôleur faisait un HEAD toutes les cinq secondes.
+    await new Promise(resolve => setTimeout(resolve, 5500));
+    expect(shop.visits.map(v => v.method + ' ' + v.path)).toEqual(
+      Array.from({ length: 10 }, (_, n) => 'GET /lecture/' + (n + 1)));
+    expect(requests).toEqual(Array.from({ length: 9 }, (_, n) => 'GET ' + shop.origin + '/lecture/' + (n + 2)));
+    await expect(popup.locator('#records article')).toHaveCount(0);
+  });
+});
+
+for (const pass of [1, 2]) {
+  test('engagement → pièce datée sans WebGPU · profil ' + pass, async () => {
+    await inShop(async (context, worker, tab, shop) => {
+      await tab.goto(shop.origin + '/panier');
+      expect(await tab.evaluate(async () => !!(await navigator.gpu?.requestAdapter()))).toBe(false);
+      await enableShop(context, worker, tab);
+      // Un premier engagement à 39,90 € constitue une vraie observation du carnet.
+      await tab.getByRole('button', { name: 'Réserver' }).click();
+      await expect(tab.getByRole('button', { name: 'Commander' })).toBeVisible();
+      await context.addCookies([{ name: 'panier', value: 'fixture', url: shop.origin }]);
+      await expect(tab.locator('#timer')).toHaveText(/09:5[0-5]/, { timeout: 8500 });
+      await tab.getByRole('button', { name: 'Commander' }).click();
+      await expect(tab).toHaveURL(shop.origin + '/confirmation');
+      let popup = await openNotebook(context, worker);
+      await popup.locator('article').filter({ hasText: '49.90 EUR' }).getByRole('button', { name: 'Revérifier une fois' }).click();
+      await expect(popup.locator('#summary')).toContainText('1 promesse non tenue');
+      await popup.close();
+      popup = await openNotebook(context, worker);
+      await expect(popup.locator('#summary')).toContainText('1 promesse non tenue');
+      const download = popup.waitForEvent('download');
+      await popup.locator('article').filter({ hasText: 'Écart mesuré' }).getByRole('button', { name: 'Exporter la pièce' }).click();
+      const file = await (await download).path();
+      const receipt = await readFile(file!, 'utf8');
+      const dates = [...receipt.matchAll(/^Date : (.+)$/gm)].map(match => Date.parse(match[1]));
+      expect(dates).toHaveLength(2);
+      expect(dates[1]).toBeGreaterThanOrEqual(dates[0]);
+      expect(receipt).toContain('49.90 EUR');
+      expect(receipt).toContain('79.90 EUR');
+      expect(receipt).toMatch(/plus bas observé 39[.,]9(?:0)? EUR/i);
+      expect(receipt).toContain('Frais de livraison : 0 EUR');
+      expect(receipt).toContain('Frais de livraison : 4.90 EUR');
+      expect(receipt).toContain('Annulation gratuite sous 14 jours');
+      expect(receipt).toContain('Annulation payante sous 7 jours');
+      expect(new Set(receipt.match(/[0-9a-f]{64}/g)).size).toBe(2);
+      if (process.env.FIELD_SAMPLE_RECEIPT && pass === 2) await writeFile(process.env.FIELD_SAMPLE_RECEIPT, receipt);
+      const visits = shop.visits.filter(v => v.path === '/panier');
+      expect(visits).toHaveLength(3);
+      expect(visits[2]).toMatchObject({ method: 'GET', cookie: undefined, referer: undefined });
+    });
+  });
+}

@@ -1,113 +1,31 @@
-const path = require('path');
+const path = require('node:path');
 const CopyPlugin = require('copy-webpack-plugin');
-const HtmlPlugin = require('html-webpack-plugin');
-const { CleanWebpackPlugin } = require('clean-webpack-plugin');
-const { merge } = require('webpack-merge');
-const MiniCssExtractPlugin = require('mini-css-extract-plugin');
 const { manifestCopyPattern } = require('./scripts/build-manifest');
 
-// `env` vient de `--env browser=firefox` ; défaut = chrome.
 module.exports = (env) => ({
-  mode: process.env.NODE_ENV || 'production',
+  mode: 'production',
+  devtool: false,
   entry: {
-    content: './src/content/index.ts',
-    popup: './src/popup/index.tsx',
-    offscreen: './src/background/offscreen-entry.ts'
+    background: './src/field/background.ts',
+    'content/index': './src/field/content.ts',
+    popup: './src/field/popup.ts',
   },
-  output: {
-    path: path.resolve(__dirname, 'dist'),
-    filename: '[name]/index.js',
-    clean: false
-  },
-  resolve: {
-    extensions: ['.ts', '.tsx', '.js', '.jsx'],
-    modules: [
-      path.resolve(__dirname, 'node_modules'),
-      'node_modules'
-    ],
-    alias: {
-      '@': path.resolve(__dirname, 'src'),
-      '@core': path.resolve(__dirname, 'src/core'),
-      '@background': path.resolve(__dirname, 'src/background'),
-      '@content': path.resolve(__dirname, 'src/content'),
-      '@popup': path.resolve(__dirname, 'src/popup'),
-      '@generative': path.resolve(__dirname, 'src/generative'),
-      '@behavioral': path.resolve(__dirname, 'src/behavioral'),
-      '@types': path.resolve(__dirname, 'src/types'),
-      '@shaders': path.resolve(__dirname, 'src/shaders'),
-      '@shared': path.resolve(__dirname, 'src/shared')
-    }
-  },
+  output: { path: path.resolve(__dirname, 'dist'), filename: '[name].js', clean: true },
+  resolve: { extensions: ['.ts', '.js'] },
   module: {
-    rules: [
-      {
-        test: /\.tsx?$/,
-        use: 'ts-loader',
-        exclude: /node_modules/
+    rules: [{
+      test: /\.ts$/,
+      loader: 'ts-loader',
+      options: {
+        onlyCompileBundledFiles: true,
+        compilerOptions: { declaration: false, declarationMap: false, sourceMap: false },
       },
-      {
-        test: /popup\/index\.css$/,
-        use: [
-          MiniCssExtractPlugin.loader,
-          'css-loader',
-          'postcss-loader'
-        ]
-      },
-      {
-        test: /(?<!popup\/index)\.css$/,
-        use: [
-          'style-loader',
-          'css-loader',
-          'postcss-loader'
-        ]
-      },
-      {
-        test: /\.(vert|frag|glsl)$/,
-        type: 'asset/source'
-      },
-      {
-        test: /\.(png|jpg|jpeg|gif|svg|ico)$/,
-        type: 'asset/resource',
-        generator: {
-          filename: 'assets/images/[name][ext]'
-        }
-      },
-      {
-        test: /\.(woff2?|ttf|eot)$/,
-        type: 'asset/resource',
-        generator: {
-          filename: 'assets/fonts/[name][ext]'
-        }
-      }
-    ]
+    }],
   },
-  performance: {
-    hints: 'warning',
-    maxEntrypointSize: 300000, // 300 KiB pour popup
-    maxAssetSize: 250000
-  },
-  plugins: [
-    new MiniCssExtractPlugin({
-      filename: '[name]/index.css'
-    }),
-    new HtmlPlugin({
-      template: './src/popup/popup-sub.html',
-      filename: 'popup/index.html',
-      chunks: [],
-      inject: false
-    }),
-    new HtmlPlugin({
-      template: './src/popup/popup-root.html',
-      filename: 'popup.html',
-      chunks: [],
-      inject: false
-    }),
-    new CopyPlugin({
-      patterns: [
-        manifestCopyPattern(env),
-        { from: 'public/offscreen.html', to: 'offscreen.html' },
-        // { from: 'src/assets', to: 'assets', noErrorOnMissing: true },
-      ]
-    })
-  ]
-})
+  plugins: [new CopyPlugin({ patterns: [
+    manifestCopyPattern(env),
+    { from: 'src/field/popup.html', to: 'popup.html' },
+    { from: 'src/field/popup.css', to: 'popup.css' },
+    { from: 'public/assets/icons/icon{16,32,48,128}.png', to: 'assets/icons/[name][ext]' },
+  ] })],
+});
