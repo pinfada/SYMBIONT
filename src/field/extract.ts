@@ -85,13 +85,20 @@ function textOf(element: Element, cache?: Map<Element, string>): string {
 }
 
 /** These labels identify an offer at an action, never evidence of a purchase. */
-function commitmentLabel(text: string): boolean {
+function commitmentAmount(text: string): string | undefined {
   const label = fold(normalize(text)).replace(/[’']/g, "'");
-  if (label.length > 160) return false;
+  if (label.length > 160) return undefined;
   const action = /^(?:(?:payer|commander|acheter|reserver)(?: maintenant| la commande| ma commande| mon panier)?|s'abonner|ajouter au panier|passer (?:la|ma) commande|valider et payer|proceder au paiement|valider (?:la|ma) commande|confirmer (?:la|ma) reservation|buy(?: now)?|pay(?: now)?|place order|book(?: now)?|subscribe)/.exec(label);
-  if (!action) return false;
-  const suffix = label.slice(action[0].length).trim().replace(/^[：:]\s*/, '').replace(/[.!]$/, '').trim();
-  return !suffix || readMoney(suffix).length === 1;
+  if (!action) return undefined;
+  let suffix = label.slice(action[0].length).trim().replace(/[.!]$/, '').trim();
+  if (!suffix) return '';
+  suffix = suffix.replace(/^(?:[：:•·|]\s*|[-–—]\s+)/, '');
+  if (suffix.startsWith('(') && suffix.endsWith(')')) suffix = suffix.slice(1, -1).trim();
+  return readMoney(suffix)[0];
+}
+
+function commitmentLabel(text: string): boolean {
+  return commitmentAmount(text) !== undefined;
 }
 
 export function isCommitmentControl(element: Element): boolean {
@@ -300,6 +307,11 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
     flush();
   };
   walk(scope);
+  for (const control of Array.from(scope.querySelectorAll('button,a[href],[role="button"]')).filter(isCommitmentControl)) {
+    if (otherContexts.some(other => other.contains(control))) continue;
+    const amount = commitmentAmount(readText(control));
+    if (amount) prices.push(amount);
+  }
   for (const line of lines.slice(0, 200)) {
     if (line.length > 500 || personal.test(fold(line))) continue;
     const timer = /(?:expire(?: dans)?|se termine dans|temps restant|offre valable encore|time left|ends in)\s*:?\s*(\d{1,2}:[0-5]\d(?::[0-5]\d)?)(?!\d)/i.exec(line);
