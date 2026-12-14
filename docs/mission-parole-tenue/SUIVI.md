@@ -1,5 +1,8 @@
 # La parole tenue · plan de terrain du 14 décembre 2026
 
+[Dernier bilan demandé par le propriétaire — conditions et revérification](#dernière-passe--conditions-et-revérification)
+
+
 **Décision à prendre après deux semaines.** Le propriétaire et deux volontaires obtiennent-ils chacun au moins une pièce utile en quinze jours ? L’essai porte sur la mémoire des engagements. L’hôte choisit chaque boutique et chaque revérification.
 
 **Base vérifiée.** La branche de mission part de `origin/main` à `78a6ddf`. Écart avec l’état des lieux : le commit de calibration `1e04760` est déjà un ancêtre de main, avec un arbre identique. Sa reprise est donc acquise. Le manifeste demande `management` et injecte le script sur toutes les pages. Le collecteur conserve les cinq dernières frappes, le contrôleur sonde le favicon, le service P2P crée une instance à l’import. Le popup prévoit un ADN fictif et un lien de boutique incomplet. Webpack construit séparément des workers et un document offscreen. Une estimation de lignes inatteignables ne mesure pas ce qui entre dans le paquet.
@@ -95,3 +98,16 @@ Quatre prix retenus sur cinq clics. Deux relevés comportent aussi le nom du pro
 ## Dernière passe · conditions et revérification
 
 Le propriétaire a confirmé la 1.0.2 sous Windows, y compris les dix variantes. L’essai des volontaires attend les preuves sur les conditions. La piste extraction part des formulations publiques déjà reçues. La piste navigateur joue les clics et le rejeu ordinaire du carnet. La piste échantillon documente les dix boutiques et le champ de Terre vivante. L’intégration vérifie la comparaison, l’export sans suivi, l’archive et le bilan. Une page refusée, un carnet vide ou une donnée omise restent visibles dans les dix lignes. L’exclusion des mots de passe est maintenue.
+
+
+### Terre vivante et décision réservée au propriétaire
+
+Le champ `input#userpassword` appartient à `form#login` dans le panneau « Se connecter » de l’en-tête, séparé du formulaire d’ajout au panier. Sur la fiche reçue pendant l’essai 1.0.2, le panneau fermé gardait une boîte de mise en page. Ses règles CSS donnaient `opacity: 0` et `pointer-events: none`. Les deux captures d’écran montraient le lien de connexion et le bouton produit, sans champ de mot de passe à l’écran. La présence d’une boîte était établie ; la visibilité du champ avait été surestimée. Aucune valeur de champ n’a été lue.
+
+La 1.0.3 garde l’exclusion. Une option à arbitrer serait d’ignorer uniquement un panneau de connexion fermé, hors du bloc de l’offre, dont tout le sous-arbre est explicitement inerte et inaccessible au clavier, en revérifiant cet état au clic. L’opacité et le blocage de la souris ne suffiraient pas. Le risque serait d’observer une page pendant l’ouverture du panneau, un focus clavier ou un remplissage automatique. Si le site ne fournit pas ces garanties, l’exclusion demeure ; cette option ne garantit donc pas la capture chez Terre vivante.
+
+### Protocole et critère de lecture
+
+Les cinq fiches de la série 1.0.2 sont reprises. Les cinq nouvelles enseignes choisies avant l’essai sont Boulanger, Darty, Fnac, Leroy Merlin et Nature & Découvertes. Les prix et textes des index de recherche ne servent pas de mesures. Le pilote de terrain a d’abord été vérifié sur un serveur local avec JavaScript marchand, un bouton qui tente une commande, un cookie de test et un second profil sans JavaScript. Le serveur a reçu un seul GET de revérification, sans cookie ni référent, et aucune commande. Un clic sur la variante avec mot de passe n’a créé ni relevé ni requête de revérification.
+
+Le dénominateur du bilan est fixé aux dix marchands, refus et exclusions compris. Une comparaison exploitable demande un relevé authentique, puis un second relevé attribuable au même produit avec au moins une même mesure pertinente de frais ou de conditions. Un prix seul, un libellé isolé, un temps de chargement ou un simple HTTP 200 ne suffisent pas. Une variation du seuil ou du délai annoncé décrit un changement dans l’offre affichée. La somme facturée et l’exécution de la livraison ne sont pas observées.
