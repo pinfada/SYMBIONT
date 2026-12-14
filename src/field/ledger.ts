@@ -4,9 +4,9 @@ export const STORAGE_KEY = 'pt_ledger_v1';
 const SESSION_KEY = 'pt_activation_v1';
 export const MAX_RECORDS = 200;
 const MAX_BYTES = 2_000_000;
-const KEYS = ['price', 'crossedPrice', 'timer', 'stock', 'terms', 'fees', 'product'] as const;
+const KEYS = ['price', 'crossedPrice', 'timer', 'stock', 'terms', 'fees', 'product', 'shippingOffer', 'deliveryTime', 'returns'] as const;
 type Snapshot = { at: string; hash: string; measures: Measures };
-export type Check = { at: string; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; unkept?: boolean; reason?: string };
+export type Check = { at: string; httpStatus?: number; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; unkept?: boolean; reason?: string };
 export type PromiseRecord = {
   id: string;
   url: string;
@@ -53,6 +53,33 @@ function fee(value: string): { value: number; currency: string; kind: string } |
   return { ...parsed, kind: label ? label[1] || (/livraison|shipping|delivery/.test(label[0]) ? 'livraison' : 'all') : 'all' };
 }
 
+type ConditionField = 'shippingOffer' | 'deliveryTime' | 'returns';
+const conditionLabels = { shippingOffer: 'Seuil de port offert', deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement' };
+
+/** A change in the carrier, region, unit, or other qualifier breaks comparability.
+ * Only the threshold or the stated duration may vary within a comparable pair. */
+function compareCondition(key: ConditionField, before: string, after: string) {
+  function parse(text: string) {
+    const normalized = text.toLocaleLowerCase('fr').replace(/\s+/g, ' ').trim().replace(/[.!]$/, '').trim();
+    const metric = key === 'shippingOffer' ? /(\d+(?:[.,]\d{1,2})?)\s*(?=€|eur\b)/g
+      : /(\d+(?:\s+à\s+\d+)?)\s*(?=heures?\b|h\b|jours?\b)/g;
+    const matches = [...normalized.matchAll(metric)];
+    if (matches.length !== 1) return { frame: normalized, numbers: [] };
+    const match = matches[0]!;
+    return { frame: normalized.replace(metric, '#'), numbers: match[1]!.split(/\s+à\s+/).map(n => Number(n.replace(',', '.'))) };
+  }
+  const a = parse(before), b = parse(after);
+  if (a.frame !== b.frame || a.numbers.length !== b.numbers.length) return undefined;
+  const changed = a.numbers.some((n, i) => n !== b.numbers[i]);
+  const sign = key === 'returns' ? -1 : 1;
+  const shifts = a.numbers.map((n, i) => sign * (b.numbers[i]! - n));
+  // A range that starts later yet retains its upper bound does not establish a
+  // worse deadline. For returns we compare only a single, explicit window.
+  const adverse = shifts.length === 1 ? shifts[0]! > 0
+    : key === 'deliveryTime' && shifts.length === 2 && shifts[0]! >= 0 && shifts[1]! > 0;
+  return { changed, adverse };
+}
+
 function seconds(value: string | undefined): number | undefined {
   if (!value || !/^\d{1,3}:[0-5]\d(?::[0-5]\d)?$/.test(value)) return undefined;
   return value.split(':').reduce((total, segment) => total * 60 + Number(segment), 0);
@@ -73,6 +100,16 @@ export function compareMeasures(before: Measures, after: Measures, elapsedMs: nu
     const a = before[key];
     const b = after[key];
     if (!a || !b) { if (a || b) missing = true; continue; }
+    if (key === 'shippingOffer' || key === 'deliveryTime' || key === 'returns') {
+      const match = compareCondition(key, a, b);
+      if (!match) { missing = true; continue; }
+      compared++;
+      if (match.changed) {
+        changes.push(`${conditionLabels[key]} : ${a} → ${b}.`);
+        if (match.adverse) unkept = true;
+      }
+      continue;
+    }
     if (key === 'timer') {
       const start = seconds(a);
       const end = seconds(b);
@@ -210,19 +247,19 @@ export class Ledger {
       return publicRecord(row);
     });
   }
-  finishFetch(id: string): Promise<void> {
+  finishFetch(id: string, httpStatus?: number): Promise<void> {
     return this.transaction(s => {
       const row = this.record(s, id);
       if (row.attempt !== 'pending') throw new Error('Vérification indisponible.');
       row.attempt = 'ready';
-      row.check = { at: new Date(this.clock()).toISOString(), status: 'unknown', reason: 'Réponse reçue ; mesures non encore extraites.' };
+      row.check = { at: new Date(this.clock()).toISOString(), httpStatus, status: 'unknown', reason: 'Réponse reçue ; mesures non encore extraites.' };
     });
   }
-  failFetch(id: string, reason: string): Promise<void> {
+  failFetch(id: string, reason: string, httpStatus?: number): Promise<void> {
     return this.transaction(s => {
       const row = this.record(s, id);
       row.attempt = 'done';
-      row.check = { at: new Date(this.clock()).toISOString(), status: 'unknown', reason };
+      row.check = { at: new Date(this.clock()).toISOString(), httpStatus, status: 'unknown', reason };
     });
   }
   check(id: string, input: unknown): Promise<PromiseRecord> {
@@ -232,7 +269,7 @@ export class Ledger {
       const measures = cleanMeasures(input);
       const comparison = compareMeasures(row.original.measures, measures, Date.parse(row.check.at) - Date.parse(row.original.at),
         row.attemptStartedAt ? Math.max(0, Date.parse(row.check.at) - Date.parse(row.attemptStartedAt)) : 0);
-      row.check = { ...await snapshot(row.url, row.check.at, measures), ...comparison };
+      row.check = { ...await snapshot(row.url, row.check.at, measures), httpStatus: row.check.httpStatus, ...comparison };
       row.attempt = 'done';
       return publicRecord(row);
     });

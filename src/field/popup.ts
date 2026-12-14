@@ -1,19 +1,21 @@
+import type { Check } from './ledger';
 import { allowedPage, extractMeasuresForReplay, isSensitiveDocument, type Measures } from './extract';
 
 export interface FieldRecord {
   id: string;
   url: string;
   original: { at: string; hash: string; measures: Measures };
-  check?: { at: string; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; unkept?: boolean; reason?: string };
+  check?: Check;
   priceHistory?: { days: 30; lowest: string; samples: number; from: string; to: string };
 }
 
 const labels: Record<keyof Measures, string> = {
   product: 'Produit', price: 'Prix', crossedPrice: 'Prix barré', timer: 'Minuteur',
-  stock: 'Stock', terms: 'Conditions', fees: 'Frais'
+  stock: 'Stock', terms: 'Conditions', fees: 'Frais', shippingOffer: 'Condition de port offert',
+  deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement'
 };
 const states = { changed: 'Écart mesuré', same: 'Mesures identiques', unknown: 'Indéterminé' };
-const limits = 'Portée SHA-256 : URL, date et mesures de chaque observation. Les dates viennent de cet appareil. L’empreinte locale ne certifie ni l’origine ni la date du contenu. Un écart entre les mesures ne prouve ni intention ni infraction. Le rejeu sans cookies peut différer de la page vue et ne charge pas son JavaScript.';
+const limits = 'Portée SHA-256 : URL, date et mesures de chaque observation. Les dates viennent de cet appareil. L’empreinte locale ne certifie ni l’origine ni la date du contenu. Les seuils, délais et conditions relevés décrivent l’offre affichée. Les frais payés et la livraison effective restent inconnus. Un écart entre les mesures ne prouve ni intention ni infraction. Le rejeu sans cookies peut différer de la page vue et ne charge pas son JavaScript.';
 
 type Reply = { ok: true; records?: FieldRecord[]; origins?: string[]; html?: string } | { ok: false; error: string };
 async function message(payload: object): Promise<Extract<Reply, { ok: true }>> {
@@ -49,6 +51,7 @@ export function pieceText(record: FieldRecord, exportedAt = new Date()): string 
   ];
   if (record.check) {
     lines.push(states[record.check.status], `Date : ${record.check.at}`, `Empreinte SHA-256 : ${record.check.hash || 'Non disponible'}`);
+    if (record.check.httpStatus) lines.push(`Réponse HTTP : ${record.check.httpStatus}`);
     if (record.check.reason) lines.push(`Observation : ${record.check.reason}`);
     lines.push(...entries(record.check.measures || {}).map(([label, value]) => `${label} : ${value}`));
   } else lines.push('Non revérifiée');
@@ -147,6 +150,7 @@ export async function mountPopup(): Promise<void> {
       article.append(observation('Promesse d’origine · capture au clic', record.original));
       if (record.check) {
         article.append(observation('Constat · rejeu sans cookies', record.check));
+        if (record.check.httpStatus) article.append(element('p', `Réponse HTTP : ${record.check.httpStatus}`));
         if (record.check.reason) article.append(element('p', record.check.reason));
       }
       if (record.priceHistory) article.append(element('p', historyText(record.priceHistory), 'hint'));

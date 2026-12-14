@@ -302,7 +302,16 @@ for (const name of Object.keys(variantCases) as (keyof typeof variantCases)[]) {
       await popup.getByRole('button', { name: 'Exporter la pièce', exact: true }).click();
       const receipt = await readFile((await (await download).path())!, 'utf8');
       await info.attach('piece-' + name, { body: receipt, contentType: 'text/plain' });
-      expect.soft(receipt).toContain('Source : ' + cleanUrl);
+      expect.soft(receipt.split(/\r?\n/).filter(line => line.startsWith('Source : '))).toEqual(['Source : ' + cleanUrl]);
+      if (name === 'utm') {
+        expect(tab.url()).toBe(cleanUrl + '?utm_source=newsletter');
+        await expect(popup.locator('#records article .source')).toHaveText('Source : ' + cleanUrl);
+        await info.attach('preuve-adresses', { contentType: 'application/json', body: JSON.stringify({
+          visite: tab.url(), carnet: record.url, affiche: await popup.locator('#records article .source').innerText(),
+          sourceExportee: receipt.split(/\r?\n/).find(line => line.startsWith('Source : ')),
+          rejeu: replay[0].method + ' ' + replay[0].path,
+        }, null, 2) });
+      }
       expect.soft(receipt).not.toMatch(tracking);
       for (const value of Object.values(expected.measures)) expect.soft(receipt).toContain(value);
       expect.soft(JSON.stringify(await extensionStorage(worker))).not.toMatch(tracking);
@@ -359,5 +368,27 @@ test('retrouve la même fiche avec offre en tête et recommandation distincte', 
       .toMatchObject({ status: 'same', unkept: false, measures: expected });
     expect(shop.visits).toHaveLength(2);
     expect(shop.visits[1]).toEqual({ method: 'GET', path: '/fiche/lampe-atelier', cookie: undefined, referer: undefined });
+  });
+});
+
+test('une hausse du seuil de port offert conserve la région et le prix du produit', async ({}, info) => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/fiche/conditions');
+    await enableShop(context, worker, tab);
+    await tab.getByRole('button', { name: 'Ajouter au panier' }).click();
+    const fixed = { price: '65 EUR', product: 'Bol Atelier', deliveryTime: 'Livraison en 48h', returns: 'Satisfait ou remboursé' };
+    const original = 'Livraison offerte dès 60 € en France métropolitaine';
+    const current = 'Livraison offerte dès 75 € en France métropolitaine';
+    await expect.poll(async () => (await storedRecords(worker))[0]?.original.measures).toMatchObject({ ...fixed, shippingOffer: original });
+    const popup = await openNotebook(context, worker);
+    await popup.getByRole('button', { name: 'Revérifier une fois' }).click();
+    await expect.poll(async () => (await storedRecords(worker))[0]?.check)
+      .toMatchObject({ status: 'changed', unkept: true, httpStatus: 200, measures: { ...fixed, shippingOffer: current } });
+    expect(shop.visits).toHaveLength(2);
+    const download = popup.waitForEvent('download');
+    await popup.getByRole('button', { name: 'Exporter la pièce' }).click();
+    const receipt = await readFile((await (await download).path())!, 'utf8');
+    for (const value of [original, current, ...Object.values(fixed), 'Réponse HTTP : 200']) expect(receipt).toContain(value);
+    await info.attach('piece-seuil-livraison', { body: receipt, contentType: 'text/plain' });
   });
 });

@@ -149,3 +149,30 @@ test('une livraison gratuite et des frais sans catégorie restent non comparable
   expect(compareMeasures({ product: 'A', fees: 'Livraison gratuite' }, { product: 'A', fees: 'Frais : 2.99 EUR' }, 1000))
     .toMatchObject({ status: 'unknown', unkept: false });
 });
+
+test('stores conditional shipping, delivery and refund wording without changing historic hashes', async () => {
+  const conditions = { shippingOffer: 'Livraison offerte dès 60 € en France métropolitaine', deliveryTime: 'Livraison en 48h', returns: 'Satisfait ou remboursé' };
+  const row = await ledger.capture(url, { product: 'A', ...conditions });
+  expect(row.original.measures).toMatchObject(conditions);
+  await ledger.beginFetch(row.id);
+  await ledger.finishFetch(row.id, 200);
+  expect((await ledger.check(row.id, { product: 'A', ...conditions })).check).toMatchObject({ status: 'same', httpStatus: 200, measures: conditions });
+});
+
+test('a higher free-shipping threshold is only comparable under the same conditions', () => {
+  const compare = (a: string, b: string) => compareMeasures({ product: 'A', shippingOffer: a }, { product: 'A', shippingOffer: b }, 0);
+  const a = 'Livraison offerte dès 60 € en France métropolitaine';
+  expect(compare(a, a.replace('60', '70'))).toMatchObject({ status: 'changed', unkept: true });
+  expect(compare(a, a.replace('60', '50'))).toMatchObject({ status: 'changed', unkept: false });
+  expect(compare(a, a.replace('60 €', '60,00 €'))).toMatchObject({ status: 'same', unkept: false });
+  expect(compare(a, 'Livraison offerte dès 70 € en Mondial Relay')).toMatchObject({ status: 'unknown', unkept: false });
+  expect(compareMeasures({ product: 'A', shippingOffer: a }, { product: 'A', fees: 'Livraison : 4.90 EUR' }, 0)).toMatchObject({ status: 'unknown', unkept: false });
+});
+
+test('compares dated delivery wording within one mode and does not infer a delivery failure', () => {
+  const compare = (a: string, b: string) => compareMeasures({ product: 'A', deliveryTime: a }, { product: 'A', deliveryTime: b }, 0);
+  expect(compare('Livraison en 48h', 'Livraison en 72h')).toMatchObject({ status: 'changed', unkept: true });
+  expect(compare('Livraison en 48h', 'Livraison en 48 jours')).toMatchObject({ status: 'unknown', unkept: false });
+  expect(compare('Mondial Relay : Livraison en 5 à 6 jours ouvrés en France.', 'Mondial Relay : Livraison en 3 à 5 jours ouvrés en France.')).toMatchObject({ status: 'changed', unkept: false });
+  expect(compareMeasures({ product: 'A', returns: 'Satisfait ou remboursé' }, { product: 'A' }, 0)).toMatchObject({ status: 'unknown', unkept: false });
+});

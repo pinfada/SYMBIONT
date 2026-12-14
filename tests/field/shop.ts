@@ -34,6 +34,16 @@ export async function openShop() {
     res.setHeader('Cache-Control', 'no-store');
     const sensitiveCase = Object.values(sensitiveCases).find(item => item.path === path);
     if (sensitiveCase) { res.end(sensitiveCase.html); return; }
+    if (path === '/fiche/conditions') {
+      const threshold = visits.filter(v => v.path === path).length === 1 ? 60 : 75;
+      res.end(`<!doctype html><html lang="fr"><head><title>Bol Atelier</title><link rel="icon" href="data:,"></head>
+        <main><section><h1>Bol Atelier</h1>
+          <script type="application/ld+json">{"@type":"Product","name":"Bol Atelier","offers":{"@type":"Offer","price":"65","priceCurrency":"EUR"}}</script>
+          <p>65 €</p><p>Livraison offerte dès ${threshold} € en France métropolitaine</p>
+          <p>Livraison en 48h</p><p>Satisfait ou remboursé</p><button>Ajouter au panier</button>
+        </section></main></html>`);
+      return;
+    }
     if (path === '/fiche/lampe-atelier') {
       res.end(`<!doctype html><html lang="fr"><head><title>Lampe Atelier</title><link rel="icon" href="data:,">
         <script type="application/ld+json">{"@type":"Product","name":"Lampe Atelier","offers":{"@type":"Offer","price":"25","priceCurrency":"EUR"}}</script></head>

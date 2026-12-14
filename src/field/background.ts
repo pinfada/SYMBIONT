@@ -124,6 +124,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
     const started = generation;
     const controller = new AbortController();
     inFlight.add(controller);
+    let httpStatus: number | undefined;
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
       if (captureUrl(row.url) !== row.url || !await registered(new URL(row.url).origin) || controller.signal.aborted) throw new Error('Page exclue ou permission retirée.');
@@ -131,16 +132,17 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
         method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
         referrer: '', referrerPolicy: 'no-referrer', headers: { Accept: 'text/html' }, signal: controller.signal,
       });
+      if (response.status >= 100 && response.status <= 599) httpStatus = response.status;
       if (response.redirected || response.url !== row.url) throw new Error('La réponse ne correspond pas à la page exacte.');
       const html = await boundedHtml(response);
       if (generation !== started || controller.signal.aborted || !await registered(new URL(row.url).origin)) throw new Error('Vérification interrompue.');
-      await ledger.finishFetch(id);
+      await ledger.finishFetch(id, httpStatus);
       return { ok: true, html };
     } catch {
       controller.abort();
       // Do not retain remote error text (it may contain URL parameters or personal data).
       const reason = 'Page inaccessible, réponse non exploitable ou permission retirée ; constat inconnu.';
-      await ledger.failFetch(id, reason).catch(() => undefined); // A concurrent clear must stay empty.
+      await ledger.failFetch(id, reason, httpStatus).catch(() => undefined); // A concurrent clear must stay empty.
       return { ok: false, error: reason };
     } finally { clearTimeout(timeout); inFlight.delete(controller); }
   }

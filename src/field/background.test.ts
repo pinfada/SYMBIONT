@@ -170,6 +170,7 @@ test.each(['network', 'mime', 'length', 'stream', 'redirect', 'status'])('fetch 
   if (failure === 'redirect') request.mockResolvedValue({ ...response, redirected: true, url: 'https://evil.example/' });
   if (failure === 'status') request.mockResolvedValue({ ...response, ok: false, status: 403 });
   expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toMatchObject({ ok: false });
+  if (failure === 'status') expect((await ledger.list())[0]?.check).toMatchObject({ httpStatus: 403, status: 'unknown' });
   expect((await ledger.list())[0]?.check?.status).toBe('unknown');
   expect(JSON.stringify(await ledger.list())).not.toContain('secret remote detail');
   expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toMatchObject({ ok: false });
