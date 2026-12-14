@@ -122,7 +122,7 @@ test('fetch refusé : recharge le constat inconnu, sans PT_CHECK ni nouvel essai
 });
 
 test('HTML sensible : PT_CHECK vide après fetch réussi', async () => {
-  (isSensitiveDocument as jest.Mock).mockReturnValue(true);
+  (extractMeasuresForReplay as jest.Mock).mockReturnValue({});
   await mountPopup();
   button('Revérifier une fois').click(); await settle();
   expect(send).toHaveBeenCalledWith({ type: 'PT_CHECK', id: record.id, measures: {} });
@@ -238,4 +238,32 @@ test('les explications sont dépliées à la première ouverture et repliées à
   await mountPopup();
   expect(document.querySelector<HTMLDetailsElement>('.welcome')!.open).toBe(false);
   localStorage.clear();
+});
+
+test('shipping annotation and factual unknown reason are readable in notebook and export', async () => {
+  const shippingConflict = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
+  records[0].original.measures = { price: '22 EUR', shippingConflict };
+  records[0].check = { at: '2026-12-14T10:00:00.000Z', status: 'unknown', httpStatus: 200,
+    reason: 'Identité du produit absente de l’une des observations ; comparaison non établie.',
+    measures: { price: '22 EUR', shippingConflict } };
+  await mountPopup();
+  for (const text of [shippingConflict, records[0].check.reason!, 'Indéterminé', 'Réponse HTTP : 200']) {
+    expect(document.querySelector('#records')!.textContent).toContain(text);
+    expect(pieceText(records[0])).toContain(text);
+  }
+  expect(send.mock.calls.map(([m]) => m.type)).toEqual(['PT_LIST']);
+});
+
+test('replay delegates sensitive-page protection to the extractor exactly once', () => {
+  (isSensitiveDocument as jest.Mock).mockReturnValue(true);
+  parseReplay('<h1>Lampe</h1>', { product: 'Lampe' });
+  expect(isSensitiveDocument).not.toHaveBeenCalled();
+  expect(extractMeasuresForReplay).toHaveBeenCalledTimes(1);
+});
+
+test.each(['<input type="password">', '<input autocomplete="cc-number">', '<h1>Dossier médical</h1>'])('real replay extractor keeps its own sensitive guard: %s', sensitive => {
+  const actual = jest.requireActual<typeof import('../extract')>('../extract');
+  (extractMeasuresForReplay as jest.Mock).mockImplementation(actual.extractMeasuresForReplay);
+  const html = '<script type="application/ld+json">{"@type":"Product","name":"Lampe","offers":{"@type":"Offer","price":"49","priceCurrency":"EUR"}}</script>';
+  expect(parseReplay(html + sensitive, { product: 'Lampe', price: '49 EUR' })).toEqual({});
 });

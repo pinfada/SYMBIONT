@@ -184,3 +184,38 @@ test('reading an equivalent Schema.org stock label does not create a stock discr
   expect(compare('OutOfStock', 'Rupture de stock').status).toBe('same');
   expect(compare('Plus que 2 articles en stock', 'InStock').status).toBe('changed');
 });
+
+const shippingConflict = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
+
+test('shipping conflict is a fixed annotation, never a capture on its own or with identity only', async () => {
+  for (const input of [{ shippingConflict }, { product: 'A', shippingConflict }]) {
+    await expect(ledger.capture(url, input)).rejects.toThrow('Aucune mesure à retenir.');
+  }
+  await expect(ledger.capture(url, { price: '22 EUR', shippingConflict: 'secret remote detail' })).rejects.toThrow();
+  const row = await ledger.capture(url, { price: '22 EUR', shippingConflict });
+  expect(row.original.measures).toEqual({ price: '22 EUR', shippingConflict });
+  await expect(new Ledger(storage).list()).resolves.toEqual([row]);
+});
+
+test('shipping ambiguity cannot establish sameness or a shipping discrepancy, but independent price changes survive', () => {
+  const original = { product: 'A', price: '22 EUR', shippingConflict };
+  for (const [before, after] of [
+    [original, original],
+    [original, { product: 'A', price: '22 EUR' }],
+    [{ product: 'A', price: '22 EUR' }, original],
+    [{ product: 'A', shippingConflict }, { product: 'A', shippingConflict }],
+    [{ product: 'A', shippingConflict, shippingOffer: 'Livraison offerte dès 40 €' }, { product: 'A', shippingOffer: 'Livraison offerte dès 60 €' }],
+  ]) expect(compareMeasures(before, after, 0)).toEqual({ status: 'unknown', unkept: false, reason: 'Les conditions de port sont ambiguës ; comparaison complète non établie.' });
+  expect(compareMeasures(original, { ...original, price: '24 EUR' }, 0)).toMatchObject({ status: 'changed', unkept: true });
+});
+
+test('unknown reasons distinguish absent measures, price, identity and differing products in one factual sentence', () => {
+  expect(compareMeasures({ product: 'A', price: '22 EUR' }, {}, 0).reason).toBe('Aucune mesure exploitable dans la réponse ; comparaison non établie.');
+  expect(compareMeasures({ product: 'A', price: '22 EUR' }, { product: 'A' }, 0).reason).toBe('Prix absent de l’une des observations ; comparaison complète non établie.');
+  expect(compareMeasures({ price: '22 EUR' }, { price: '22 EUR' }, 0).reason).toBe('Identité du produit absente de l’une des observations ; comparaison non établie.');
+  expect(compareMeasures({ price: '22 EUR' }, {}, 0).reason).toBe('Identité du produit absente de l’une des observations ; comparaison non établie.');
+  expect(compareMeasures({ product: 'A', price: '22 EUR' }, { product: 'B', price: '22 EUR' }, 0).reason).toBe('Les identités de produit diffèrent ; comparaison non établie.');
+  const lpo = { product: 'A', price: '18.90 EUR', deliveryTime: 'Livraison en 48h' };
+  expect(compareMeasures(lpo, { product: 'A', deliveryTime: 'Livraison en 48h' }, 0).reason).toContain('Prix absent');
+  expect(compareMeasures(lpo, { product: 'A', deliveryTime: 'Livraison en 72h' }, 0)).toMatchObject({ status: 'changed', unkept: true });
+});

@@ -1,5 +1,5 @@
 import type { Check } from './ledger';
-import { allowedPage, extractMeasuresForReplay, isSensitiveDocument, type Measures } from './extract';
+import { allowedPage, extractMeasuresForReplay, type Measures } from './extract';
 
 export interface FieldRecord {
   id: string;
@@ -12,7 +12,7 @@ export interface FieldRecord {
 const labels: Record<keyof Measures, string> = {
   product: 'Produit', price: 'Prix', crossedPrice: 'Prix barré', timer: 'Minuteur',
   stock: 'Stock', terms: 'Conditions', fees: 'Frais', shippingOffer: 'Condition de port offert',
-  deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement'
+  deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement', shippingConflict: 'Observation sur le port'
 };
 const states = { changed: 'Écart mesuré', same: 'Mesures identiques', unknown: 'Indéterminé' };
 const limits = 'Portée SHA-256 : URL, date et mesures de chaque observation. Les dates viennent de cet appareil. L’empreinte locale ne certifie ni l’origine ni la date du contenu. Les seuils, délais et conditions relevés décrivent l’offre affichée. Les frais payés et la livraison effective restent inconnus. Un écart entre les mesures ne prouve ni intention ni infraction. Le rejeu sans cookies peut différer de la page vue et ne charge pas son JavaScript.';
@@ -30,7 +30,7 @@ export function parseReplay(html: string, original: Measures = {}): Measures {
   const template = document.createElement('template');
   template.innerHTML = html;
   try {
-    return isSensitiveDocument(template.content) ? {} : extractMeasuresForReplay(template.content, original);
+    return extractMeasuresForReplay(template.content, original);
   } finally {
     template.content.replaceChildren();
   }

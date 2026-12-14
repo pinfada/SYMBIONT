@@ -4,7 +4,8 @@ export const STORAGE_KEY = 'pt_ledger_v1';
 const SESSION_KEY = 'pt_activation_v1';
 export const MAX_RECORDS = 200;
 const MAX_BYTES = 2_000_000;
-const KEYS = ['price', 'crossedPrice', 'timer', 'stock', 'terms', 'fees', 'product', 'shippingOffer', 'deliveryTime', 'returns'] as const;
+const KEYS = ['price', 'crossedPrice', 'timer', 'stock', 'terms', 'fees', 'product', 'shippingOffer', 'deliveryTime', 'returns', 'shippingConflict'] as const;
+const SHIPPING_CONFLICT = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
 type Snapshot = { at: string; hash: string; measures: Measures };
 export type Check = { at: string; httpStatus?: number; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; unkept?: boolean; reason?: string };
 export type PromiseRecord = {
@@ -26,6 +27,7 @@ export function cleanMeasures(input: unknown): Measures {
   for (const key of KEYS) {
     const value = (input as Measures)[key];
     if (value === undefined) continue;
+    if (key === 'shippingConflict' && value !== SHIPPING_CONFLICT) throw new Error('Signal de port invalide.');
     if (typeof value !== 'string' || value.length > 2000) throw new Error('Mesure trop longue ou invalide.');
     const normalized = value.normalize('NFC').replace(/\s+/g, ' ').trim();
     if (normalized) result[key] = normalized;
@@ -95,16 +97,21 @@ function seconds(value: string | undefined): number | undefined {
 
 /** Absence is not a change. Different products cannot substantiate a comparison. */
 export function compareMeasures(before: Measures, after: Measures, elapsedMs: number, responseDurationMs = 0): Pick<Check, 'status' | 'reason'> & { unkept: boolean } {
-  if (!before.product || !after.product || before.product !== after.product) {
-    return { status: 'unknown', unkept: false, reason: 'Produit absent ou différent ; comparaison non établie.' };
+  if (before.product && !KEYS.some(key => after[key])) return { status: 'unknown', unkept: false, reason: 'Aucune mesure exploitable dans la réponse ; comparaison non établie.' };
+  if (!before.product || !after.product) {
+    return { status: 'unknown', unkept: false, reason: 'Identité du produit absente de l’une des observations ; comparaison non établie.' };
   }
+  if (before.product !== after.product) return { status: 'unknown', unkept: false, reason: 'Les identités de produit diffèrent ; comparaison non établie.' };
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return { status: 'unknown', unkept: false, reason: 'Horloge locale incohérente.' };
   const changes: string[] = [];
   const notes: string[] = [];
   let unkept = false;
   let compared = 0;
-  let missing = false;
-  for (const key of KEYS.filter(k => k !== 'product')) {
+  const shippingAmbiguous = !!(before.shippingConflict || after.shippingConflict);
+  let missing = shippingAmbiguous;
+  for (const key of KEYS.filter(k => k !== 'product' && k !== 'shippingConflict')) {
+    // The annotation is never a measure, and ambiguous shipping cannot establish a tariff change.
+    if (shippingAmbiguous && (key === 'fees' || key === 'shippingOffer')) continue;
     const a = before[key];
     const b = after[key];
     if (!a || !b) { if (a || b) missing = true; continue; }
@@ -155,7 +162,13 @@ export function compareMeasures(before: Measures, after: Measures, elapsedMs: nu
     }
   }
   if (changes.length) return { status: 'changed', unkept, reason: [...changes, ...notes].join(' ') + (missing ? ' Certaines mesures restent non comparables.' : '') };
-  if (!compared || missing) return { status: 'unknown', unkept: false, reason: ['Mesures absentes ou non comparables ; aucun écart établi.', ...notes].join(' ') };
+  if (!compared || missing) {
+    const reason = shippingAmbiguous ? 'Les conditions de port sont ambiguës ; comparaison complète non établie.'
+      : !!before.price !== !!after.price ? 'Prix absent de l’une des observations ; comparaison complète non établie.'
+      : notes.length ? 'Le minuteur du HTML reçu ne permet pas de confirmer son évolution dans la page ; comparaison non établie.'
+      : 'Mesures absentes ou non comparables ; aucun écart établi.';
+    return { status: 'unknown', unkept: false, reason };
+  }
   return { status: 'same', unkept: false, reason: 'Mesures comparables identiques, après prise en compte du temps écoulé.' };
 }
 
@@ -220,7 +233,7 @@ export class Ledger {
   capture(url: string, input: unknown): Promise<PromiseRecord> {
     return this.transaction(async state => {
       const measures = cleanMeasures(input);
-      if (!Object.keys(measures).length) throw new Error('Aucune mesure à retenir.');
+      if (!KEYS.some(key => key !== 'product' && key !== 'shippingConflict' && measures[key])) throw new Error('Aucune mesure à retenir.');
       const at = new Date(this.clock()).toISOString();
       const row: StoredRecord = { id: crypto.randomUUID(), url, original: await snapshot(url, at, measures) };
       const current = amount(measures.price);
