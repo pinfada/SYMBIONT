@@ -31,7 +31,7 @@ beforeEach(() => {
     if (message.type === 'PT_LIST') return { ok: true, records };
     if (message.type === 'PT_FETCH') return { ok: true, html: '<div itemprop="price">59 €</div>' };
     if (message.type === 'PT_CHECK') {
-      records[0].check = { at: '2026-12-14T10:00:00.000Z', hash: 'check-sha256', measures: message.measures, status: 'changed' };
+      records[0].check = { at: '2026-12-14T10:00:00.000Z', hash: 'check-sha256', measures: message.measures, status: 'changed', unkept: true };
     }
     if (message.type === 'PT_CLEAR') records = [];
     return { ok: true };
@@ -218,4 +218,13 @@ test('extracteur réel : JSON-LD lu dans le template, scripts et images restent 
   expect(parseReplay('<script type="application/ld+json">{"@type":"Product","name":"Lampe","offers":{"@type":"Offer","price":"49","priceCurrency":"EUR"}}</script><img src="https://tracker.example/pixel"><script>window.pwned=1</script>')).toEqual({ price: '49 EUR', product: 'Lampe' });
   expect(document.querySelector('img')).toBeNull();
   expect((window as any).pwned).toBeUndefined();
+});
+
+test('une baisse mesurée reste visible sans entrer dans le nombre de promesses non tenues', async () => {
+  records[0].check = { at: '2026-12-14T10:00:00.000Z', status: 'changed', measures: { price: '39 EUR' } };
+  await mountPopup();
+  expect(document.querySelector('#summary')!.textContent).toContain('1 écart mesuré');
+  expect(document.querySelector('#summary')!.textContent).not.toContain('1 promesse non tenue');
+  expect(document.querySelector('#records')!.textContent).toContain('39 EUR');
+  expect(document.querySelector('#active-shops')!.textContent).toContain('Aucune collecte active');
 });

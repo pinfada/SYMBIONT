@@ -4,7 +4,7 @@ export interface FieldRecord {
   id: string;
   url: string;
   original: { at: string; hash: string; measures: Measures };
-  check?: { at: string; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; reason?: string };
+  check?: { at: string; hash?: string; measures?: Measures; status: 'changed' | 'same' | 'unknown'; unkept?: boolean; reason?: string };
   priceHistory?: { days: 30; lowest: string; samples: number; from: string; to: string };
 }
 
@@ -15,7 +15,7 @@ const labels: Record<keyof Measures, string> = {
 const states = { changed: 'Écart mesuré', same: 'Mesures identiques', unknown: 'Indéterminé' };
 const limits = 'Portée SHA-256 : URL, date et mesures de chaque observation. Les dates viennent de cet appareil. L’empreinte locale ne certifie ni l’origine ni la date du contenu. Un écart entre les mesures ne prouve ni intention ni infraction. Le rejeu sans cookies peut différer de la page vue et ne charge pas son JavaScript.';
 
-type Reply = { ok: true; records?: FieldRecord[]; html?: string } | { ok: false; error: string };
+type Reply = { ok: true; records?: FieldRecord[]; origins?: string[]; html?: string } | { ok: false; error: string };
 async function message(payload: object): Promise<Extract<Reply, { ok: true }>> {
   const reply: Reply = await chrome.runtime.sendMessage(payload);
   if (!reply || !reply.ok) throw new Error(reply && !reply.ok ? reply.error : 'Le registre ne répond pas.');
@@ -123,9 +123,15 @@ export async function mountPopup(): Promise<void> {
     if (!Array.isArray(reply.records)) throw new Error('Le carnet reçu est illisible.');
     recordsNode.replaceChildren();
     const changed = reply.records.filter(record => record.check?.status === 'changed').length;
-    get('summary').textContent = changed
-      ? `${changed} promesse${changed === 1 ? '' : 's'} non tenue${changed === 1 ? '' : 's'} — écart${changed === 1 ? '' : 's'} mesuré${changed === 1 ? '' : 's'}.`
-      : 'Aucun écart mesuré à ce stade.';
+    const unkept = reply.records.filter(record => record.check?.status === 'changed' && record.check.unkept).length;
+    const differences = `${changed} écart${changed > 1 ? 's' : ''} mesuré${changed > 1 ? 's' : ''}.`;
+    const count = unkept === 1 ? '1 promesse non tenue' : `${unkept} promesses non tenues`;
+    get('summary').textContent = unkept ? `${count} · ${differences}` : changed ? differences : 'Aucun écart mesuré à ce stade.';
+    const sites = get('active-shops');
+    sites.replaceChildren();
+    if (reply.origins?.length) {
+      for (const origin of reply.origins) sites.append(element('li', origin));
+    } else sites.append(element('li', 'Aucune collecte active.'));
     if (!reply.records.length) recordsNode.append(element('p', 'Aucune promesse retenue. Autorisez une boutique, puis utilisez son bouton d’engagement.'));
     for (const record of [...reply.records].sort((a, b) => b.original.at.localeCompare(a.original.at))) {
       const article = element('article', undefined, 'record');
@@ -179,7 +185,7 @@ export async function mountPopup(): Promise<void> {
       const remove = element('button', 'Retirer cette boutique', 'secondary');
       remove.addEventListener('click', () => void run(async () => {
         if (!await chrome.permissions.remove({ origins: [origin] })) throw new Error('La permission n’a pas pu être retirée.');
-        await refreshPermissions();
+        await Promise.all([refreshPermissions(), refreshRecords()]);
         inform('Permission retirée. Les pièces déjà retenues sont conservées.');
       }));
       row.append(remove);
@@ -195,8 +201,8 @@ export async function mountPopup(): Promise<void> {
     const requesting = chrome.permissions.request({ origins: [active.origin] });
     const [, granted] = await Promise.all([preparing, requesting]);
     if (!granted) throw new Error('Permission refusée. Aucune capture activée.');
-    await refreshPermissions();
-    inform('Boutique autorisée. Revenez sur la page pour votre engagement.');
+    await Promise.all([refreshPermissions(), refreshRecords()]);
+    inform('Permission accordée. Vérifiez la liste des boutiques où la collecte est active.');
   }));
   get('refresh-records').addEventListener('click', () => void run(async () => {
     await refreshRecords();
