@@ -92,7 +92,8 @@ function money(amount: unknown, currency: unknown): string | undefined {
 }
 function readMoney(text: string): string[] {
   // Match the whole amount: never salvage a suffix from malformed/negative values.
-  const match = new RegExp(`^${moneyPattern}$`, 'i').exec(normalize(text));
+  const amountText = normalize(text).replace(/(\d)\s*([.,])\s+(\d{1,2})(?=\s|€|$)/g, '$1$2$3').replace(/(\d)\s+([.,])(?=\d{1,2}(?:\s|€|$))/g, '$1$2');
+  const match = new RegExp(`^${moneyPattern}(?:\\s+TTC)?$`, 'i').exec(amountText);
   const value = match && money(match[1], match[2]);
   return value ? [value] : [];
 }
@@ -147,9 +148,13 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
       measures.price = price;
       const stock = availability(offer.availability);
       if (stock) measures.stock = stock;
-      const name = productName(products[0]?.name);
-      if (name) measures.product = name;
+
     }
+  }
+  // Identity requires an actual Product -> Offer relationship, not proximity in a graph.
+  if (offer && products[0] && [products[0].offers].flat().includes(offer)) {
+    const name = productName(products[0].name);
+    if (name) measures.product = name;
   }
   const micro = microOffers[0];
   if (micro && !ignored(micro)) {
@@ -163,7 +168,7 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
     if (price && measures.price && price !== measures.price) return { measures: {}, ambiguous: true };
     if (price) {
       measures.price = price;
-      const name = microProducts[0] ? productName(prop(microProducts[0], 'name')) : undefined;
+      const name = microProducts[0]?.contains(micro) ? productName(prop(microProducts[0], 'name')) : undefined;
       if (name && measures.product && name !== measures.product) return { measures: {}, ambiguous: true };
       if (name) measures.product = name;
     }
@@ -171,9 +176,24 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
   return { measures, ambiguous: false };
 }
 
-function context(button: Element): Element | null {
+function primaryHeading(root: ParentNode): Element | undefined {
+  const headings = Array.from(root.querySelectorAll('h1')).filter(element => !!textOf(element));
+  return headings.length === 1 && productName(textOf(headings[0]!)) ? headings[0] : undefined;
+}
+
+function context(button: Element, heading: Element | undefined, controls: Element[]): Element | null {
+  // Expand a quantity form/actions wrapper only inside the unique primary H1's
+  // container. Never cross another article/section/product boundary to reach it.
+  if (heading) {
+    for (let candidate = button.parentElement; candidate && !candidate.matches('body,html'); candidate = candidate.parentElement) {
+      if (candidate.contains(heading)) {
+        if (controls.filter(control => candidate!.contains(control)).length === 1) return candidate;
+        break;
+      }
+      if (candidate.matches('section,article,[itemscope]')) break;
+    }
+  }
   const boundary = button.closest('section,article,form,[itemscope]');
-  // A submit-only form often sits inside the product's promise block.
   if (boundary?.matches('form') && textOf(boundary) === textOf(button)) {
     return boundary.parentElement?.closest('section,article,[itemscope]') || boundary;
   }
@@ -182,19 +202,35 @@ function context(button: Element): Element | null {
   return parent && !parent.matches('body,html') ? parent : null;
 }
 
+function layout(root: ParentNode) {
+  const controls = Array.from(root.querySelectorAll('button,a[href],[role="button"]')).filter(isCommitmentControl);
+  const heading = primaryHeading(root);
+  const controlContexts = new Map(controls.map(control => [control, context(control, heading, controls)]));
+  const contexts = [...new Set(Array.from(controlContexts.values()).filter((value): value is Element => !!value))];
+  return { controls, heading, controlContexts, contexts };
+}
+
+function globalProduct(root: ParentNode): ReturnType<typeof structured> {
+  const head = root.querySelector('head');
+  const metadata = head ? structured(head) : undefined;
+  // Some shops put Product JSON-LD at the end of body, after head WebPage metadata.
+  return metadata && (metadata.ambiguous || metadata.measures.product) ? metadata : structured(root);
+}
+
 /** A chosen control scopes capture. Without one, ambiguous replay stays unknown. */
 export function extractMeasures(root: ParentNode, selectedControl?: Element): Measures {
   if (isSensitiveDocument(root)) return {};
-  const controls = Array.from(root.querySelectorAll('button,a[href],[role="button"]')).filter(isCommitmentControl);
+  const { controls, heading, controlContexts, contexts } = layout(root);
   if (selectedControl && !controls.includes(selectedControl)) return {};
-  const controlContexts = new Map(controls.map(control => [control, context(control)]));
-  const contexts = [...new Set(Array.from(controlContexts.values()).filter((value): value is Element => !!value))];
   if (!selectedControl && contexts.length > 1) return {};
   const scope = selectedControl ? controlContexts.get(selectedControl) : contexts[0];
   if (selectedControl && !scope) return {};
-  // Global metadata has no demonstrated relationship to a selected control.
-  const metadata = structured(selectedControl ? scope! : root);
   if (scope && Array.from(controlContexts.values()).filter(value => value === scope).length > 1) return {};
+  return extractScope(root, scope, contexts, !!selectedControl, heading);
+}
+
+function extractScope(root: ParentNode, scope: Element | null | undefined, contexts: Element[], contextual: boolean, heading?: Element): Measures {
+  const metadata = structured(contextual ? scope! : root);
   const result = { ...metadata.measures };
   if (!scope) return metadata.ambiguous ? {} : result;
   const otherContexts = contexts.filter(candidate => candidate !== scope && scope.contains(candidate));
@@ -242,7 +278,8 @@ export function extractMeasures(root: ParentNode, selectedControl?: Element): Me
     else if (!timer && !stock && !/^(?:annulation|cancellation|retour|frais|livraison|shipping|delivery|sous-total)\b/i.test(line)) {
       const priceText = line.replace(/^prix(?: TTC| de vente)?\s*:?\s*/i, '').replace(/^[^—–]+ [—–] /, '');
       const amounts = readMoney(priceText);
-      if (/^prix\b/i.test(line) && !amounts.length) invalidPrice = true;
+      const competing = Array.from(line.matchAll(new RegExp(moneyPattern, 'gi'))).length > 1;
+      if (competing || (!amounts.length && (/^prix\b/i.test(line) || (/^[-+\d]/.test(line) && /€|\$|£|\b(?:EUR|USD|GBP|CHF|CAD|AUD|JPY)\b/i.test(line))))) invalidPrice = true;
       prices.push(...amounts);
     }
   }
@@ -256,7 +293,36 @@ export function extractMeasures(root: ParentNode, selectedControl?: Element): Me
     if (value) result[key as keyof Measures] = value;
   }
   const price = unique(hasTotal ? totals : prices);
+  if (!hasTotal && contextual && heading && scope.contains(heading) && !otherContexts.some(other => other.contains(heading))) {
+    const global = globalProduct(root);
+    const name = productName(textOf(heading));
+    if (!global.ambiguous && name && global.measures.product === name) {
+      if ((price && global.measures.price && price !== global.measures.price) ||
+          (result.price && global.measures.price && result.price !== global.measures.price) ||
+          (result.product && result.product !== name)) return {};
+      Object.assign(result, { ...global.measures, ...result });
+    }
+  }
   if (price && result.price && price !== result.price) return {};
   if (price && !result.price) result.price = price;
   return result;
+}
+
+
+/** Replay needs the original identity; anonymous baskets and ambiguous names stay unknown. */
+export function extractMeasuresForReplay(root: ParentNode, original: Measures): Measures {
+  const name = productName(original.product);
+  if (!name || name !== original.product || isSensitiveDocument(root)) return {};
+  const { controls, heading, controlContexts, contexts } = layout(root);
+  if (!controls.length) {
+    const metadata = structured(root);
+    return !metadata.ambiguous && metadata.measures.product === name ? metadata.measures : {};
+  }
+  const matches: Measures[] = [];
+  for (const scope of contexts) {
+    if (Array.from(controlContexts.values()).filter(value => value === scope).length !== 1) continue;
+    const measures = extractScope(root, scope, contexts, true, heading);
+    if (measures.product === name && Object.keys(measures).some(key => key !== 'product')) matches.push(measures);
+  }
+  return matches.length === 1 ? matches[0]! : {};
 }

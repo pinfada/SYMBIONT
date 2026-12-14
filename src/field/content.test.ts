@@ -49,6 +49,24 @@ describe('consented field content entry', () => {
     submit?.({ target: document.querySelector('form'), submitter: null, isTrusted: true } as unknown as Event);
     expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
   });
+  test('does not scan the document for an ordinary click', () => {
+    require('./content');
+    const target = document.querySelector('span')!;
+    target.textContent = 'Découvrir les produits';
+    const query = jest.spyOn(document, 'querySelectorAll');
+    click?.({ target, isTrusted: true, button: 0 } as unknown as Event);
+    expect(query).not.toHaveBeenCalled();
+  });
+  test('sends the primary product identity from head JSON-LD with a quantity form', () => {
+    document.head.innerHTML = '<script type="application/ld+json">{"@type":"Product","name":"Lampe Atelier","offers":{"@type":"Offer","price":"18.9","priceCurrency":"EUR"}}</script>';
+    document.body.innerHTML = '<div><h1>Lampe Atelier</h1><p>18,90 € TTC</p><form><label>Quantité<input></label><button><span>Ajouter au panier</span></button></form></div><article><p>9 €</p><button>Acheter</button></article>';
+    const input = document.querySelector('input')!;
+    Object.defineProperty(input, 'value', { get: () => { throw new Error('Field read'); } });
+    try {
+      require('./content'); fire();
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'PT_CAPTURE', measures: { product: 'Lampe Atelier', price: '18.90 EUR' } }, expect.any(Function));
+    } finally { document.head.innerHTML = ''; }
+  });
   test('ignores synthetic clicks', () => {
     require('./content'); fire(false);
     expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();

@@ -1,12 +1,12 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { mountPopup, parseReplay, pieceText, type FieldRecord } from '../popup';
-import { extractMeasures, isSensitiveDocument } from '../extract';
+import { extractMeasuresForReplay, isSensitiveDocument } from '../extract';
 
 jest.mock('../extract', () => ({
   allowedPage: (url: string) => /^https?:/.test(url) && !url.includes('banque'),
   isSensitiveDocument: jest.fn(),
-  extractMeasures: jest.fn()
+  extractMeasuresForReplay: jest.fn()
 }), { virtual: true });
 
 const record: FieldRecord = {
@@ -25,7 +25,7 @@ beforeEach(() => {
   document.body.innerHTML = readFileSync(join(__dirname, '../popup.html'), 'utf8');
   records = [JSON.parse(JSON.stringify(record))];
   granted = [];
-  (extractMeasures as jest.Mock).mockReturnValue({ price: '59 €' });
+  (extractMeasuresForReplay as jest.Mock).mockReturnValue({ price: '59 €' });
   (isSensitiveDocument as jest.Mock).mockReturnValue(false);
   send = jest.fn(async (message: { type: string; measures?: object }) => {
     if (message.type === 'PT_LIST') return { ok: true, records };
@@ -95,6 +95,7 @@ test('une revérification explicite, puis extraction et PT_CHECK plats, état et
   verify.click(); verify.click();
   await settle();
   expect(send.mock.calls.filter(([m]) => m.type === 'PT_FETCH')).toEqual([[{ type: 'PT_FETCH', id: record.id }]]);
+  expect(extractMeasuresForReplay).toHaveBeenCalledWith(expect.anything(), record.original.measures);
   expect(send).toHaveBeenCalledWith({ type: 'PT_CHECK', id: record.id, measures: { price: '59 €' } });
   expect(document.querySelector('#summary')!.textContent).toContain('1 promesse non tenue');
   expect(button('Revérification effectuée').disabled).toBe(true);
@@ -130,7 +131,7 @@ test('HTML sensible : PT_CHECK vide après fetch réussi', async () => {
 test('rejeu en template détaché, aucun script ou sous-document ajouté au popup', () => {
   const html = '<img src="https://tracker.example/pixel"><iframe src="https://tracker.example"></iframe><script>window.pwned=1</script><div itemprop="price">59</div>';
   parseReplay(html);
-  const root = (extractMeasures as jest.Mock).mock.calls[0][0];
+  const root = (extractMeasuresForReplay as jest.Mock).mock.calls[0][0];
   expect(root.nodeType).toBe(Node.DOCUMENT_FRAGMENT_NODE);
   expect(root.isConnected).toBe(false);
   expect(document.querySelector('img,iframe')).toBeNull();
@@ -213,9 +214,9 @@ test('résumé sans zéro artificiel et carnet récent en premier', async () => 
 
 test('extracteur réel : JSON-LD lu dans le template, scripts et images restent détachés', () => {
   const actual = jest.requireActual<typeof import('../extract')>('../extract');
-  (extractMeasures as jest.Mock).mockImplementation(actual.extractMeasures);
+  (extractMeasuresForReplay as jest.Mock).mockImplementation(actual.extractMeasuresForReplay);
   (isSensitiveDocument as jest.Mock).mockImplementation(actual.isSensitiveDocument);
-  expect(parseReplay('<script type="application/ld+json">{"@type":"Product","name":"Lampe","offers":{"@type":"Offer","price":"49","priceCurrency":"EUR"}}</script><img src="https://tracker.example/pixel"><script>window.pwned=1</script>')).toEqual({ price: '49 EUR', product: 'Lampe' });
+  expect(parseReplay('<script type="application/ld+json">{"@type":"Product","name":"Lampe","offers":{"@type":"Offer","price":"49","priceCurrency":"EUR"}}</script><img src="https://tracker.example/pixel"><script>window.pwned=1</script>', { product: 'Lampe', price: '49 EUR' })).toEqual({ price: '49 EUR', product: 'Lampe' });
   expect(document.querySelector('img')).toBeNull();
   expect((window as any).pwned).toBeUndefined();
 });

@@ -1,4 +1,4 @@
-import { allowedPage, extractMeasures, isCommitmentControl, isSensitiveDocument } from './extract';
+import { allowedPage, extractMeasures, isCommitmentControl } from './extract';
 
 // This entry is injected by the worker only after per-origin consent. The marker
 // lives in the extension's isolated world and survives reinjection in this page.
@@ -8,8 +8,7 @@ if (!state.__symbiontParoleTenueInstalled && window.top === window && !chrome.ex
   let clicked: Element | undefined;
   const capture = (event: Event, control: Element | null): boolean => {
     if (!event.isTrusted || window.top !== window || chrome.extension?.inIncognitoContext ||
-      !allowedPage(window.location.href) || isSensitiveDocument(document) ||
-      !control || !isCommitmentControl(control)) return false;
+      !control || !isCommitmentControl(control) || !allowedPage(window.location.href)) return false;
     const measures = extractMeasures(document, control);
     if (!Object.keys(measures).some(key => key !== 'product')) return false;
     try {

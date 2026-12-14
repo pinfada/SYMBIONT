@@ -294,6 +294,7 @@ for (const name of Object.keys(variantCases) as (keyof typeof variantCases)[]) {
         }
       }
       if (name === 'fiche-produit-classique') {
+        expect.soft(checked.check?.status).toBe('same');
         expect.soft(checked.check?.measures?.terms).toBeUndefined();
         expect.soft(JSON.stringify(checked.check)).not.toMatch(/Câble|\b9\.90 EUR/);
       }
@@ -342,5 +343,21 @@ test('option recommandation · Acheter ne retient jamais le casque principal', a
       expect(records[0].original.measures.price).toBe('9.90 EUR');
       expect(JSON.stringify(records)).not.toMatch(/Casque Atelier|49\.90 EUR|79\.90 EUR/);
     }
+  });
+});
+
+test('retrouve la même fiche avec offre en tête et recommandation distincte', async () => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/fiche/lampe-atelier');
+    await enableShop(context, worker, tab);
+    await tab.getByRole('button', { name: 'Ajouter au panier', exact: true }).click();
+    const expected = { price: '25 EUR', product: 'Lampe Atelier', fees: 'Livraison gratuite' };
+    await expect.poll(async () => (await storedRecords(worker))[0]?.original.measures).toMatchObject(expected);
+    const popup = await openNotebook(context, worker);
+    await popup.getByRole('button', { name: 'Revérifier une fois' }).click();
+    await expect.poll(async () => (await storedRecords(worker))[0]?.check)
+      .toMatchObject({ status: 'same', unkept: false, measures: expected });
+    expect(shop.visits).toHaveLength(2);
+    expect(shop.visits[1]).toEqual({ method: 'GET', path: '/fiche/lampe-atelier', cookie: undefined, referer: undefined });
   });
 });

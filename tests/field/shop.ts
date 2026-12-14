@@ -34,6 +34,14 @@ export async function openShop() {
     res.setHeader('Cache-Control', 'no-store');
     const sensitiveCase = Object.values(sensitiveCases).find(item => item.path === path);
     if (sensitiveCase) { res.end(sensitiveCase.html); return; }
+    if (path === '/fiche/lampe-atelier') {
+      res.end(`<!doctype html><html lang="fr"><head><title>Lampe Atelier</title><link rel="icon" href="data:,">
+        <script type="application/ld+json">{"@type":"Product","name":"Lampe Atelier","offers":{"@type":"Offer","price":"25","priceCurrency":"EUR"}}</script></head>
+        <main><section><h1>Lampe Atelier</h1><p>25 €</p><p>Livraison gratuite</p>
+        <form><label>Quantité <input type="number" value="1"></label><button type="button">Ajouter au panier</button></form></section>
+        <section><h2>Autres articles</h2><article><p>12 €</p><button>Acheter</button></article></section></main></html>`);
+      return;
+    }
     const variant = /^\/v\/([a-z-]+)(?:\?|$)/.exec(path)?.[1];
     if (variant && Object.prototype.hasOwnProperty.call(variants, variant)) {
       res.end(variants[variant as keyof typeof variants].html);

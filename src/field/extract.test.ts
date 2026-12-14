@@ -1,5 +1,5 @@
 import { variants } from '../../tests/field/variants';
-import { allowedPage, extractMeasures, isSensitiveDocument } from './extract';
+import { allowedPage, extractMeasures, extractMeasuresForReplay, isSensitiveDocument } from './extract';
 
 const parse = (html: string): DocumentFragment => {
   const template = document.createElement('template');
@@ -285,4 +285,113 @@ test('ignores editable descendants before reading their text or metadata', () =>
 test.each(['<p>49,90 €</p><p>59 €</p>', '<p>Prix : -49 €</p>', '<p>99 €</p>'])('rejects conflicting visible prices even with valid metadata: %s', visible => {
   const root = parse(`<section>${ld(product)}${visible}<button>Commander</button></section>`);
   expect(extractMeasures(root, root.querySelector('button')!)).toEqual({});
+});
+
+
+describe('head metadata binding and identified replay', () => {
+  const page = (body: string, value: unknown = product) => new DOMParser().parseFromString(`<html><head>${ld(value)}</head><body>${body}</body></html>`, 'text/html');
+  const primary = (action = '<button>Ajouter au panier</button>', price = '<p>49,90 €</p>') => `<section><h1>Casque test</h1>${price}${action}</section>`;
+  const recommendation = '<article><h2>Câble</h2><p>9 €</p><button>Acheter</button></article>';
+  const replay = extractMeasuresForReplay;
+  test('binds a unique visible H1 and a head Product/Offer with corroborated price', () => {
+    const root = page(primary());
+    expect(extractMeasures(root, root.querySelector('button')!)).toMatchObject({ product: 'Casque test', price: '49.90 EUR' });
+  });
+  test('head + two contexts: captures and replays only the identified product', () => {
+    const root = page(primary() + recommendation);
+    const original = extractMeasures(root, root.querySelector('button')!);
+    expect(original).toMatchObject({ product: 'Casque test', price: '49.90 EUR' });
+    const changed = page(primary(undefined, '<p>59,90 €</p>') + recommendation, { ...product, offers: { ...offer, price: '59.90' } });
+    expect(replay(changed, original)).toMatchObject({ product: 'Casque test', price: '59.90 EUR' });
+    expect(extractMeasures(root, root.querySelectorAll('button')[1]!)).toEqual({ price: '9 EUR' });
+    expect(extractMeasures(root)).toEqual({});
+  });
+  test.each([
+    '<form><label>Quantité<input type="number" value="2"></label><button>Ajouter au panier</button></form>',
+    '<div class="actions"><button>Ajouter au panier</button></div>',
+  ])('expands primary action container safely: %s', action => {
+    const root = page(primary(action) + recommendation);
+    expect(extractMeasures(root, root.querySelector('button')!)).toMatchObject({ product: 'Casque test', price: '49.90 EUR' });
+  });
+  test('supports a div product container around H1, price and action wrapper', () => {
+    const root = page('<main><div><h1>Casque test</h1><p>49,90 €</p><div class="actions"><button>Acheter</button></div></div>' + recommendation + '</main>');
+    expect(extractMeasures(root, root.querySelector('button')!)).toMatchObject({ product: 'Casque test', price: '49.90 EUR' });
+  });
+  test('does not expand a recommendation form to the primary product', () => {
+    const root = page('<main>' + primary() + '<article><form><label>Quantité<input></label><p>9 €</p><button>Acheter</button></form></article></main>');
+    expect(extractMeasures(root, root.querySelectorAll('button')[1]!)).toEqual({ price: '9 EUR' });
+  });
+  test('rejects a head/visible price disagreement', () => {
+    const root = page(primary(undefined, '<p>59,90 €</p>'));
+    expect(extractMeasures(root, root.querySelector('button')!)).toEqual({});
+  });
+  test('does not borrow a head product for a different or duplicate H1', () => {
+    const root = page('<section><h1>Câble</h1><p>49,90 €</p><button>Acheter</button></section>');
+    expect(extractMeasures(root, root.querySelector('button')!)).not.toHaveProperty('product');
+    const duplicate = page(primary() + primary());
+    expect(replay(duplicate, { product: 'Casque test', price: '49.90 EUR' })).toEqual({});
+  });
+  test('does not associate a detached Offer with an unrelated Product', () => {
+    const root = page(primary(), [{ '@type': 'Product', name: 'Casque test' }, offer]);
+    expect(extractMeasures(root, root.querySelector('button')!)).not.toHaveProperty('product');
+  });
+  test('keeps anonymous cart replay and partial-name matches unknown', () => {
+    const root = page(primary() + recommendation);
+    expect(replay(root, { price: '49.90 EUR' })).toEqual({});
+    expect(replay(root, { product: 'Casque', price: '49.90 EUR' })).toEqual({});
+  });
+  test('refuses two separately corroborated blocks carrying the original name', () => {
+    const root = page(primary() + `<article>${ld(product)}<p>49,90 €</p><button>Acheter</button></article>`);
+    expect(replay(root, { product: 'Casque test', price: '49.90 EUR' })).toEqual({});
+  });
+  test.each(['<p>Prix TTC : 49,90 €</p>', '<p>49,90 € TTC</p>', '<p><span>49</span><sup>,90</sup><span>€</span></p>'])('recognizes simple TTC/split prices: %s', price => {
+    const root = page(primary(undefined, price));
+    expect(extractMeasures(root, root.querySelector('button')!)).toMatchObject({ product: 'Casque test', price: '49.90 EUR' });
+  });
+  test.each(['<p><span>49,90 €</span><span>59,90 €</span></p>', '<p>49,90 €</p><p>59,90 €</p>'])('never approximates competing prices: %s', price => {
+    const root = page(primary(undefined, price));
+    expect(extractMeasures(root, root.querySelector('button')!)).toEqual({});
+  });
+  test('replay with an external stylesheet stays inert and rejects a password of unknown visibility', () => {
+    const root = page(primary());
+    root.head.insertAdjacentHTML('beforeend', '<link rel="stylesheet" href="https://external.invalid/style.css">');
+    root.body.insertAdjacentHTML('beforeend', '<div class="hidden-login"><input type="password"></div>');
+    expect(replay(root, { product: 'Casque test', price: '49.90 EUR' })).toEqual({});
+  });
+});
+
+describe('identified replay without controls', () => {
+  test('keeps a unique matching JSON-LD product and offer when no button is served', () => {
+    expect(extractMeasuresForReplay(parse(ld(product)), { product: 'Casque test', price: '39 EUR' }))
+      .toEqual({ product: 'Casque test', price: '49.90 EUR', stock: 'InStock' });
+  });
+  test('rejects missing, different, or multiple identities without controls', () => {
+    expect(extractMeasuresForReplay(parse(ld(product)), { price: '39 EUR' })).toEqual({});
+    expect(extractMeasuresForReplay(parse(ld(product)), { product: 'Autre produit' })).toEqual({});
+    expect(extractMeasuresForReplay(parse(ld([product, product])), { product: 'Casque test' })).toEqual({});
+  });
+  test('binds a body Product identity without treating an untaxed price specification as the visible price', () => {
+    const named = { ...product, offers: { '@type': 'Offer', priceSpecification: { '@type': 'UnitPriceSpecification', price: '40', priceCurrency: 'EUR', valueAddedTaxIncluded: false } } };
+    const root = new DOMParser().parseFromString(`<head>${ld({ '@type': 'WebPage', name: 'Fiche inventée' })}</head><body>
+      <div><h1>Casque test</h1><p>49,90 € TTC</p><form><label>Quantité<input value="2"></label><button>Ajouter au panier</button></form></div>
+      <article><p>9 €</p><button>Acheter</button></article>${ld(named)}</body>`, 'text/html');
+    expect(extractMeasures(root, root.querySelector('button')!)).toEqual({ product: 'Casque test', price: '49.90 EUR' });
+    expect(extractMeasuresForReplay(root, { product: 'Casque test', price: '39 EUR' })).toEqual({ product: 'Casque test', price: '49.90 EUR' });
+  });
+});
+
+describe('rendered versus inert price visibility', () => {
+  const body = '<div><h1>Lampe Atelier</h1><p><span class="old-price">0,00 €</span><span>18,90 € TTC</span></p><form><label>Quantité<input value="1"></label><button>Ajouter au panier</button></form></div><article><p>9 €</p><button>Acheter</button></article>';
+  const metadata = ld({ ...product, name: 'Lampe Atelier', offers: { ...offer, price: '18.9' } });
+  test('reads 18.90 from the rendered primary wrapper when CSS actually hides the other price', () => {
+    document.head.innerHTML = metadata + '<style>.old-price {display:none}</style>';
+    document.body.innerHTML = body;
+    try {
+      expect(extractMeasures(document, document.querySelector('button')!)).toMatchObject({ product: 'Lampe Atelier', price: '18.90 EUR' });
+    } finally { document.head.innerHTML = ''; document.body.innerHTML = ''; }
+  });
+  test('does not infer an external stylesheet rule from a class name during replay', () => {
+    const root = new DOMParser().parseFromString(`<head>${metadata}<link rel="stylesheet" href="https://external.invalid/style.css"></head><body>${body}</body>`, 'text/html');
+    expect(extractMeasuresForReplay(root, { product: 'Lampe Atelier', price: '18.90 EUR' })).toEqual({});
+  });
 });

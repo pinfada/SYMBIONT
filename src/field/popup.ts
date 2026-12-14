@@ -1,4 +1,4 @@
-import { allowedPage, extractMeasures, isSensitiveDocument, type Measures } from './extract';
+import { allowedPage, extractMeasuresForReplay, isSensitiveDocument, type Measures } from './extract';
 
 export interface FieldRecord {
   id: string;
@@ -24,11 +24,11 @@ async function message(payload: object): Promise<Extract<Reply, { ok: true }>> {
 
 // The fragment is never adopted into the live document. Its resources stay inert;
 // popup.html additionally forbids network, frames, images, media and remote scripts.
-export function parseReplay(html: string): Measures {
+export function parseReplay(html: string, original: Measures = {}): Measures {
   const template = document.createElement('template');
   template.innerHTML = html;
   try {
-    return isSensitiveDocument(template.content) ? {} : extractMeasures(template.content);
+    return isSensitiveDocument(template.content) ? {} : extractMeasuresForReplay(template.content, original);
   } finally {
     template.content.replaceChildren();
   }
@@ -163,7 +163,7 @@ export async function mountPopup(): Promise<void> {
           const fetched = await message({ type: 'PT_FETCH', id: record.id });
           let measures: Measures = {};
           if (typeof fetched.html === 'string') {
-            try { measures = parseReplay(fetched.html); } catch { /* A successful but unreadable fetch yields unknown. */ }
+            try { measures = parseReplay(fetched.html, record.original.measures); } catch { /* A successful but unreadable fetch yields unknown. */ }
           }
           await message({ type: 'PT_CHECK', id: record.id, measures });
           inform('Constat enregistré. Consultez les mesures et leurs limites.');
