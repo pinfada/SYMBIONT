@@ -119,3 +119,15 @@ Sur le cas nº 2, le navigateur a chargé `http://127.0.0.1:34383/v/utm?utm_sour
 Sur une autre fiche fictive, le prix est resté à 65 €. Le seuil de port offert en France métropolitaine est passé de 60 à 75 €. Le carnet a mesuré un écart défavorable sur ce seul seuil et conservé le territoire dans les deux observations. Les deux dates, les empreintes et le code HTTP 200 figurent dans la pièce. [Pièce du changement de seuil](PIECE-SEUIL.txt)
 
 **Archive testée.** Chrome 1.0.3, 69 804 octets. SHA-256 `179476fd8aa935a038cf6be4954406170c4ba28ea66934156f13cc59ba189f9e`. [Télécharger le ZIP 1.0.3](https://raw.githubusercontent.com/pinfada/SYMBIONT/e8442d315f265c058b849fa05813dfda01b0fbff/docs/mission-parole-tenue/SYMBIONT-Chrome.zip)
+
+### Validation de la version 1.0.3
+
+La relecture Claude a reproduit une régression sur un bloc commençant par « Livraison » qui masquait un prix concurrent, des frais ou une condition d’annulation. Les neuf reproductions donnent à nouveau le résultat attendu. Le second passage a vérifié la relecture partielle des conditions quand le prix reste ambigu et le verrou qui limite la revérification à l’adresse du relevé. Un test dédié écarte aussi le texte d’une carte de recommandation en pied de page.
+
+Le build, le typage TypeScript et la vérification d’intégrité du ZIP passent. Les 23 scénarios Playwright ont réussi sur le contenu décompressé de cette archive en 108,4 s, dont les dix variantes du propriétaire. La suite Jest compte 1 009 tests réussis et sept ignorés en 89,7 s.
+
+### Clics et revérifications sur les dix fiches
+
+Le pilote ouvre chaque fiche dans un profil vierge avec le JavaScript marchand actif. Les requêtes de lecture ordinaires sont permises au chargement. Les commandes, POST, WebSocket et service workers marchands sont bloqués. Avant le clic sur le bouton d’origine, le pilote coupe le réseau. Chromium atteste le clic et le script de l’extension écrit son propre relevé. Pour la contre-épreuve sans JavaScript, le navigateur sert à la même adresse une copie du corps HTTP et des ressources passives reçus pendant cette visite. Cette copie évite une seconde visite chez le marchand.
+
+Le pilote ferme les onglets marchands avant d’ouvrir le réseau pour le bouton « Revérifier une fois » du carnet. Il compte les GET vers l’adresse exacte du relevé et vérifie les en-têtes réellement sortis. Une fiche refusée ou exclue reste dans le dénominateur. Un carnet vide ne fournit aucune adresse à revérifier. [Pilote de terrain](../../tests/field/merchant-probe.cjs)
