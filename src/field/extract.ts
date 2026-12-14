@@ -7,8 +7,8 @@ import { personal, sensitive } from './url';
 import { independentStatements, shopStatements, statementFamily, statementKey, statementStart, statementText, unknownFollowing } from './offer-statements';
 export { allowedPage } from './url';
 
-// A hidden login modal is common on public product pages. Only rendering evidence
-// permits this exception; aria-hidden, inert and opacity do not hide a field.
+// A hidden login modal is common on public product pages. Rendering evidence
+// is required; aria-hidden, inert and opacity alone never suffice.
 function definitelyHidden(element: Element): boolean {
   const live = element.isConnected && element.ownerDocument.defaultView;
   if (live) {
@@ -27,6 +27,21 @@ function definitelyHidden(element: Element): boolean {
   return ['hidden', 'collapse'].includes(visibility);
 }
 
+const passwordSelector = 'input[type="password" i], [autocomplete="current-password" i], [autocomplete="new-password" i]';
+/** Removable exception: no focus or autofill access, and an explicit closed state.
+ * Do not infer this from a merchant class, offscreen position, or field contents. */
+function closedDisabledPanel(element: Element): boolean {
+  const panel = element.closest('[inert][aria-hidden="true"]');
+  if (!panel) return false;
+  const view = panel.isConnected && panel.ownerDocument.defaultView;
+  const style = view ? view.getComputedStyle(panel) : (panel as HTMLElement).style;
+  if (style.opacity !== '0' || style.pointerEvents !== 'none') return false;
+  const active = panel.ownerDocument.activeElement;
+  if (active && panel.contains(active)) return false;
+  const passwords = Array.from(panel.querySelectorAll(passwordSelector));
+  return passwords.length > 0 && passwords.every(field => field.matches(':disabled'));
+}
+
 const fields = 'input,textarea,select,option,[contenteditable]:not([contenteditable="false"])';
 function headingText(element: Element): string {
   if (element.closest(fields)) return '';
@@ -34,13 +49,15 @@ function headingText(element: Element): string {
 }
 export function isSensitiveDocument(root: ParentNode): boolean {
   if (root.querySelector('[autocomplete^="cc-" i], [itemtype*="Medical"], [itemtype*="Patient"], [itemtype*="BankOrCreditUnion"]')) return true;
-  const passwords = root.querySelectorAll('input[type="password" i], [autocomplete="current-password" i], [autocomplete="new-password" i]');
-  if (Array.from(passwords).some(element => !definitelyHidden(element))) return true;
+  const passwords = root.querySelectorAll(passwordSelector);
+  const offerContexts = passwords.length ? layout(root).contexts : [];
+  if (Array.from(passwords).some(element => offerContexts.some(scope => scope.contains(element)) ||
+      (!definitelyHidden(element) && !closedDisabledPanel(element)))) return true;
   return Array.from(root.querySelectorAll('title,h1,h2,[role="heading"]')).some(element => {
     const label = fold(headingText(element));
     if (!sensitive.test(label)) return false;
     const withoutLogin = label.replace(/\b(?:login|signin|auth|oauth|connexion|password|reset-password)\b/g, '');
-    return sensitive.test(withoutLogin) || element.matches('title') || !definitelyHidden(element);
+    return sensitive.test(withoutLogin) || element.matches('title') || (!definitelyHidden(element) && !closedDisabledPanel(element));
   });
 }
 

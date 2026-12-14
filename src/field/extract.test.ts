@@ -604,3 +604,27 @@ describe('review regression: policy wrappers never swallow existing measures', (
       .toEqual({ price: '49.90 EUR', timer: '09:59' });
   });
 });
+
+describe('removable closed external login panel exception', () => {
+  const page = (panel: string, inside = false) => parse(`<section><h1>Casque</h1><p>49 €</p>${inside ? panel : ''}<button>Commander</button></section>${inside ? '' : panel}`);
+  const panel = '<div inert aria-hidden="true" style="opacity:0;pointer-events:none"><h2>Connexion</h2><input type="password" disabled></div>';
+  test('allows only an explicitly closed inert external panel with disabled password', () => {
+    const root = page(panel);
+    expect(isSensitiveDocument(root)).toBe(false);
+    expect(extractMeasures(root)).toEqual({ price: '49 EUR' });
+  });
+  test.each(['hidden', 'style="display:none"', 'style="visibility:hidden"'])('always excludes passwords inside the offer even %s', attrs => {
+    expect(extractMeasures(page(`<div ${attrs}><input type="password"></div>`, true))).toEqual({});
+  });
+  test('does not exempt a closed inert panel inside the offer', () => expect(extractMeasures(page(panel, true))).toEqual({}));
+  test.each([
+    panel.replace(' disabled', ''), panel.replace(' inert', ''), panel.replace(' aria-hidden="true"', ''),
+    panel.replace('opacity:0', 'opacity:1'), panel.replace(' disabled', ' tabindex="-1" autocomplete="off"'),
+  ])('stays cautious when any proof is absent: %#', html => expect(extractMeasures(page(html))).toEqual({}));
+  test('reads neither field values nor default values', () => {
+    const root = page(panel);
+    const field = root.querySelector('input')!;
+    for (const key of ['value', 'defaultValue']) Object.defineProperty(field, key, { get: () => { throw new Error('Field read forbidden'); } });
+    expect(extractMeasures(root)).toEqual({ price: '49 EUR' });
+  });
+});
