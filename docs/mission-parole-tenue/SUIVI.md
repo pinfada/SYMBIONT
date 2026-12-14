@@ -15,7 +15,9 @@
 
 **Risques et questions ouvertes.** Prix dynamiques, variantes de produit, redirections, sites sensibles, données personnelles dans les pages et couverture de prix sur trente jours. À soumettre à un avocat : formulation de la pièce, portée de l’empreinte locale, conditions de rejeu des marchands, consentement et statut de l’éditeur. L’utilité chez trois personnes reste la décision de terrain. Arrêt après le paquet Chrome, avant les gènes et le partage.
 
-## Bilan remis au propriétaire · arrêt à l’étape 3
+Le [bilan de reprise sur les dix variantes et les fiches marchandes](#reprise-du-14-décembre-au-soir--capture-au-clic) se trouve après le premier essai.
+
+## Premier bilan · archive 1.0.1 (historique)
 
 **Étape 1 jouée.** Sur `main`, une visite a produit un HEAD sur le favicon et l’ouverture du popup a tenté de joindre la signalisation (7,1 s). Sur l’archive de terrain, un profil vierge a ouvert le carnet et accordé une permission réelle, puis parcouru dix pages locales. Le serveur a reçu les dix GET de navigation. Playwright et le journal réseau de Chromium ont relevé zéro appel supplémentaire de l’extension (8,3 s). La résolution des hôtes externes était coupée et les tentatives surveillées. Le paquet passe de 734 fichiers (8 248 584 octets) à 10 (86 024 octets). Les anciens workers, services sociaux, composants décoratifs et dépendances WebLLM sont hors du paquet. Le collecteur de frappes a aussi été retiré du module historique.
 
@@ -30,3 +32,62 @@
 **Relecture et limites.** Trois fils Codex ont travaillé sur des fichiers disjoints. Claude Sonnet a relu le carnet et la preuve. Claude Opus a relu les permissions, la collecte et la comparaison, puis contrôlé les correctifs. Une baisse de prix ou une variation de stock reste un écart. Le compteur retient les écarts défavorables reconnus. Le minuteur de la fixture repart bien ; le HTML de rejeu ne permet pas de confirmer ce que son JavaScript afficherait. Le carnet conserve les deux valeurs et cette réserve. Les conditions hors lexique, les offres ambiguës et les espaces sensibles peuvent être omis. Les pages portant un champ de mot de passe, même masqué, et certaines URL de produits ou de suivi sont exclues par prudence. Le profil de terrain reste en clair. Les questions juridiques du plan restent ouvertes.
 
 **Décision attendue.** Après quinze jours, le propriétaire et les deux volontaires indiquent chacun le nombre de pièces utiles et d’engagements manqués. Seuil de poursuite : une promesse rompue utile par personne. Si les exclusions ont empêché des captures utiles, le propriétaire pourra arbitrer leur portée. Les étapes 4 à 7 attendent sa décision.
+
+## Reprise du 14 décembre au soir · capture au clic
+
+Le propriétaire a reproduit la pièce et le silence réseau sur Windows. Sur ses dix variantes, une seule capture était complète. L’ancien essai LDLC validait la revérification, le pilote avait fourni les mesures initiales. L’essai des volontaires est suspendu.
+
+Pistes de reprise : rejouer les dix HTML du propriétaire sur les deux archives, prendre le bloc du bouton effectivement cliqué, traiter les totaux de panier, écarter les paramètres de suivi avant le stockage et mesurer les clics sur cinq boutiques réelles sans achat. Une permission par boutique reste nécessaire. La relecture de collecte revient à Claude Opus. Le ZIP vérifié sera conservé sur la branche de la PR 19.
+
+Le rejeu de la 1.0.1 sous Chromium a reproduit les observations du propriétaire en 108,5 s. Le témoin a conservé le prix, les frais et l’annulation. Le panier a conservé les frais et l’annulation. Les huit autres variantes ont laissé le carnet vide.
+
+« Ajouter au panier » retient une offre affichée à cet instant. La date, le prix proposé et les conditions peuvent être relus dans le carnet. L’acte de paiement et l’exécution d’une commande ne sont pas observés.
+
+### Les dix pages du propriétaire
+
+**10 sur 10 réussies sur la 1.0.2**, contre une capture complète sur dix sur la 1.0.1.
+
+Les dix documents HTML, leurs libellés et la requête du cas nº 2 sont identiques à la pièce jointe. Chaque ligne part d’un profil vierge, autorise la boutique, vérifie que le carnet est vide, puis clique sur le vrai bouton. Le scénario vérifie le relevé original et la pièce texte exportée. Pour les lignes 1 à 7, « conditions du casque » désigne l’annulation gratuite sous 14 jours, les frais de livraison à 0 € et le prix barré de 79,90 €.
+
+| Nº | Page et bouton | Prix retenu | Autres mesures vérifiées |
+|---:|---|---:|---|
+| 1 | Témoin, Commander | 49,90 € | Conditions du casque |
+| 2 | Lien avec `utm_source=newsletter` | 49,90 € | Conditions du casque. URL nettoyée dans le registre, le rejeu et l’export |
+| 3 | Formulaire de connexion masqué | 49,90 € | Conditions du casque |
+| 4 | Ajouter au panier | 49,90 € | Conditions du casque |
+| 5 | Passer la commande | 49,90 € | Conditions du casque |
+| 6 | Valider et payer | 49,90 € | Conditions du casque |
+| 7 | Procéder au paiement | 49,90 € | Conditions du casque |
+| 8 | Panier de deux articles, Commander | **59,80 €** | Total du panier, livraison gratuite, annulation gratuite sous 14 jours |
+| 9 | Tableau, Payer 54,80 € | **54,80 €** | Total du tableau, livraison à 4,90 €, retour gratuit pendant 30 jours |
+| 10 | Acheter maintenant, avec suggestion voisine | **49,90 €** | Prix barré 79,90 €, en stock, livraison gratuite. La suggestion à 9,90 € est écartée |
+
+### Ce que le carnet peut comparer
+
+Deux relevés peuvent être comparés lorsque le même produit est reconnu. Le nom de la fiche et les métadonnées de l’offre permettent de retrouver le bloc d’origine même si la page comporte des recommandations. Une identité absente ou ambiguë donne un constat indéterminé. Un panier sans identité produit peut ainsi fournir une trace datée du total affiché. Sa reconstruction sans cookies et la somme réellement débitée restent inconnues.
+
+Le champ de mot de passe visible, les pages sensibles et les paramètres privés restent exclus. Une fenêtre de connexion rendue invisible peut être écartée lors du clic. Pendant la revérification, une classe dont le masquage dépend d’une feuille de style externe peut empêcher de confirmer cette invisibilité. Le carnet rend alors un constat indéterminé. Le formulaire de connexion et les routes comme `/connexion` restent protégés. Les chemins avec un paramètre de session après un point-virgule sont refusés.
+
+La relecture Claude Opus a reproduit la perte du nom d’un produit dont le JSON-LD se trouvait dans l’en-tête du document. La première archive corrigée a échoué au scénario ajouté pour cette disposition. Le test exige désormais prix, produit et frais identiques avant et après le rejeu, même avec une recommandation voisine. Le test de silence réseau et celui du panier modifié continuent à utiliser les entrées ordinaires de l’extension.
+
+**Vérification du ZIP.** Les 22 scénarios Playwright ont réussi en 95,7 s sur Chromium 156 sous Linux, après décompression du fichier livré. Tous les fichiers de l’extension extraite sont identiques à ceux du build. Les deux parcours sans WebGPU ont produit leur pièce en 7,5 s chacun. Sur dix navigations silencieuses, le serveur a reçu uniquement les dix visites (7,9 s). TypeScript et le manifeste sont valides. Jest a réussi 941 tests ; 7 étaient ignorés (90,3 s). La seconde ouverture du carnet garde le choix de boutique et le résumé visibles dans une fenêtre de 440 × 600 pixels. Le texte d’accueil peut être redéplié.
+
+**Archive à télécharger.** Chrome 1.0.2, 65 723 octets. SHA-256 `c651c24eaeee87d770d6d32f9350e48897f39b42774a1ddc1e5845fdb810c18c`. La notice d’installation est incluse. [Télécharger le ZIP testé](https://raw.githubusercontent.com/pinfada/SYMBIONT/afd92f9c53f513d0596f5208e286cbab83acb0a0/docs/mission-parole-tenue/SYMBIONT-Chrome.zip)
+
+### Cinq fiches marchandes, cinq clics avec le ZIP final
+
+Le 14 décembre 2026, Chromium 141 sous Linux a chargé chaque fiche directement par HTTPS dans un profil vierge. Le JavaScript marchand était désactivé ; les ressources passives de même origine étaient autorisées. Après chargement, le pilote a coupé le réseau, accordé la permission de la boutique par la boîte Chrome et vérifié que le script du ZIP était actif et le carnet vide. Playwright a cliqué sur le bouton d’ajout au panier d’origine. Le pilote a ensuite lu le carnet. Il n’a fourni aucune mesure, aucun achat n’a eu lieu et aucun appel au marchand n’a été autorisé après la coupure. Une seule fiche a été ouverte à la fois.
+
+| Fiche publique | Mesures du carnet après le clic | Omissions et raison observée | Durée du parcours |
+|---|---|---|---:|
+| [Terre vivante](https://www.terrevivante.org/boutique/livres/permaculture-jardin-bio/potager/je-demarre-mon-potager-bio/) | Aucune capture | Le champ de mot de passe possède une boîte de mise en page dans ce rendu. La protection de la page écarte aussi le prix affiché de 15,00 €. | 12,8 s |
+| [Boutique LPO](https://boutique.lpo.fr/produit/JO1198) | 18,90 €, Mangeoire LPO pour pots de nourrissage, En stock | « Livraison en 48h » et « Satisfait ou remboursé » sortent des motifs de frais ou de retour reconnus. | 11,1 s |
+| [Bibiche fait son cirque](https://bibichefaitsoncirque.fr/produit/mug-emaille-h2o/) | 14,99 € | Le titre et les métadonnées emploient des tirets différents. Le rapprochement du nom échoue. Le port offert à partir de 79 € reste une condition de seuil. | 15,0 s |
+| [Maison Delagarde](https://maisondelagarde.fr/produit/confiture-orange-sanguine/) | 8,90 €, Confiture artisanale Maison Delagarde orange sanguine | « Disponibilité : En stock » et le seuil de livraison offerte dès 60 € sont absents du relevé. Ces formulations sortent des motifs reconnus. | 18,0 s |
+| [Les Savons de Joya](https://lessavonsdejoya.com/pack.html) | 22 € | Plusieurs offres et un nom différent figurent dans les métadonnées. Le prix visible est retenu seul. La livraison offerte à partir de 40 € dépend du panier et du mode choisi. | 12,3 s |
+
+Quatre prix retenus sur cinq clics. Deux relevés comportent aussi le nom du produit. Le même ZIP a donné les mêmes mesures au clic sur les cinq copies des corps HTTP, servis à leurs URL avec les ressources déjà reçues. Aucun contenu marchand réel ne figure dans les fixtures du dépôt. Le pilote de mesure est [consultable dans la branche](../../tests/field/merchant-probe.cjs).
+
+**Autres résultats de la reconnaissance sur l’archive intermédiaire.** LDLC a servi la fiche Raspberry Pi Pico (HTTP 200). Les contrôles d’achat présents dans son HTML étaient invisibles dans ce rendu sans JavaScript ; aucun clic. La Semence Bio a répondu HTTP 403 ; aucun clic. Chez Mirette, le clic avec le script actif a laissé le carnet vide. Ces trois boutiques ne comptent pas dans les cinq clics sur le ZIP final. [Fiche LDLC](https://www.ldlc.com/fiche/PB00627355.html) · [Fiche La Semence Bio](https://www.lasemencebio.com/radis/48-semences-bio-reproductibles-radis-de-18-jours-bio.html) · [Fiche Mirette](https://mirette-arts.com/products/mug-froufrou)
+
+**Arrêt à l’étape 3.** Les essais marchands portent sur le clic et la capture. Le prix débité, la revérification de ces cinq boutiques en situation réelle, le fonctionnement de cette version sur Windows ou Firefox et le nombre de pièces utiles en quinze jours restent à éprouver. Le propriétaire décide du départ chez les volontaires. La PR nº 19 reste en brouillon.
