@@ -6,9 +6,9 @@ Le projet vise un organisme dont la vie dépend des constats qu’il confirme. L
 
 ## Essai Chrome
 
-1. Décompressez l’archive de terrain dans un dossier que vous garderez pendant l’essai.
+1. Téléchargez le [ZIP Chrome depuis la branche de mission](https://github.com/pinfada/SYMBIONT/raw/refs/heads/mission/parole-tenue/docs/mission-parole-tenue/SYMBIONT-Chrome.zip) et décompressez-le dans un dossier que vous garderez pendant l’essai.
 2. Ouvrez `chrome://extensions`, activez le **Mode développeur**, puis cliquez sur **Charger l’extension non empaquetée**. Choisissez le dossier contenant `manifest.json`.
-3. Ouvrez une fiche produit, puis le carnet depuis l’icône SYMBIONT dans le menu des extensions. Autorisez la boutique avant votre engagement.
+3. Ouvrez une fiche produit, puis le carnet depuis l’icône SYMBIONT dans le menu des extensions. Autorisez la boutique avant votre engagement. Un ajout au panier retient le prix proposé au clic.
 
 La notice accompagne l’archive. [Notice complète](docs/mission-parole-tenue/INSTALLER.txt) · [Chargement d’une extension locale dans Chrome](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
 
