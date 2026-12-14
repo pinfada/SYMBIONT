@@ -1,6 +1,6 @@
 # La parole tenue · plan de terrain du 14 décembre 2026
 
-[Dernier bilan demandé par le propriétaire — conditions et revérification](#dernière-passe--conditions-et-revérification)
+[Version 1.0.4 · mesure sur dix nouvelles boutiques](#mesure-unique-sur-dix-nouvelles-boutiques) · [Version 1.0.3 · première série de dix](#dernière-passe--conditions-et-revérification)
 
 
 **Décision à prendre après deux semaines.** Le propriétaire et deux volontaires obtiennent-ils chacun au moins une pièce utile en quinze jours ? L’essai porte sur la mémoire des engagements. L’hôte choisit chaque boutique et chaque revérification.
@@ -200,3 +200,11 @@ SHA-256 du ZIP : `c1904db1f5cbbe439ae89e6c59e75176cca37df2b2dc8fdee612551d15f508
 Claude a vérifié que retirer `7f72f4e` restitue l’arbre de la base conservatrice. Si une page a été capturée uniquement grâce à cette exception et présente encore le panneau au rejeu, la comparaison reste indéterminée. Le carnet indique que les mesures sont absentes ou que le produit n’a pas pu être identifié. Il ne diagnostique pas la présence du panneau à l’écran de l’hôte. Un dépassement de délai ou une redirection peuvent également donner un motif générique d’interruption ou d’échec réseau.
 
 **Bibiche fait son cirque.** Sur la fiche réelle avec JavaScript actif, le pilote a cliqué sur « Fermer » dans la fenêtre newsletter, puis sur « Expédition/Livraison » comme le ferait un visiteur. Le panneau était fermé avant le clic et visible ensuite. Le clic sur le bouton d’ajout au panier a retenu le mug à 14,99 €, son stock et la mention complète « Frais de port offerts à partir de 79€ d’achat (hors pros et commandes spécifiques réalisées sur-mesure hors du eshop). » Le relevé n’ajoute pas la gratuité du port sur ce mug. L’essai a pris 21,6 s. Après coupure du réseau, le nombre de requêtes autorisées est resté à 85. Aucun GET de revérification, aucune inscription à la newsletter. L’ouverture explicite de l’accordéon appartient à cette calibration. Elle n’est pas appliquée à l’échantillon neuf. Un accordéon laissé fermé ne fournit pas cette mesure.
+
+**Contrôle complémentaire décidé avant exécution.** La relecture a relevé que le test Chromium du panneau fermé s’arrêtait au clic. Pour que le propriétaire sache à quoi s’attendre en gardant cette option, nous vérifions aussi le constat affiché par le véritable carnet sur une fiche fictive dont le panneau reste présent. Cette preuve locale utilise le ZIP déjà figé et se situe hors échantillon. En 10,5 s, le clic attesté a retenu la lampe à 25 € et la livraison gratuite. Le GET unique du carnet a obtenu HTTP 200 sans cookie ni référent. Le constat affiché et exporté est « Aucune mesure exploitable dans la réponse ; comparaison non établie. » Le statut est indéterminé.
+
+### Mesure unique sur dix nouvelles boutiques
+
+Après gel, chaque fiche est chargée avec le JavaScript marchand actif. Le pilote ferme une éventuelle newsletter par un bouton visible, isole le navigateur avant le clic d’engagement et lit le carnet créé par le script du ZIP. En cas de relevé, le bouton « Revérifier une fois » déclenche un seul GET vers son adresse exacte. Les POST, les paiements, les WebSocket et les service workers marchands sont bloqués. Ces restrictions peuvent modifier le rendu par rapport au Chrome personnel d’un volontaire.
+
+Les remplacements prévus avant la première visite ne servent qu’en cas de refus initial. Une fiche accessible qui ne fournit aucun bouton, prix ou constat garde sa place dans les dix. Les sept tests ignorés de la suite historique restent signalés. Sur la révision mesurée, 1 070 tests Jest sont passés en 88,7 s.
