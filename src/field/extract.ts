@@ -28,6 +28,20 @@ function definitelyHidden(element: Element): boolean {
 }
 
 const passwordSelector = 'input[type="password" i], [autocomplete="current-password" i], [autocomplete="new-password" i]';
+// A closed panel can still occupy space. Only the rendered page can establish
+// its effective styling. The inert replay must keep the password exclusion.
+function closedDisabledPanel(element: Element): boolean {
+  const panel = element.closest('[inert][aria-hidden="true"]');
+  const view = panel?.ownerDocument.defaultView;
+  if (!panel?.isConnected || !view || panel.contains(panel.ownerDocument.activeElement) ||
+      panel.matches('dialog[open],[popover]') || panel.querySelector('dialog[open],[popover]')) return false;
+  const style = view.getComputedStyle(panel);
+  if (!['block', 'inline-block', 'flex', 'inline-flex', 'grid', 'inline-grid', 'flow-root'].includes(style.display) ||
+      style.opacity !== '0' || style.pointerEvents !== 'none') return false;
+  const passwords = Array.from(panel.querySelectorAll(passwordSelector));
+  return passwords.length > 0 && passwords.every(field => field.matches('input:disabled'));
+}
+
 const fields = 'input,textarea,select,option,[contenteditable]:not([contenteditable="false"])';
 function headingText(element: Element): string {
   if (element.closest(fields)) return '';
@@ -38,12 +52,12 @@ export function isSensitiveDocument(root: ParentNode): boolean {
   const passwords = root.querySelectorAll(passwordSelector);
   const offerContexts = passwords.length ? layout(root).contexts : [];
   if (Array.from(passwords).some(element => offerContexts.some(scope => scope.contains(element)) ||
-      !definitelyHidden(element))) return true;
+      (!definitelyHidden(element) && !closedDisabledPanel(element)))) return true;
   return Array.from(root.querySelectorAll('title,h1,h2,[role="heading"]')).some(element => {
     const label = fold(headingText(element));
     if (!sensitive.test(label)) return false;
     const withoutLogin = label.replace(/\b(?:login|signin|auth|oauth|connexion|password|reset-password)\b/g, '');
-    return sensitive.test(withoutLogin) || element.matches('title') || !definitelyHidden(element);
+    return sensitive.test(withoutLogin) || element.matches('title') || (!definitelyHidden(element) && !closedDisabledPanel(element));
   });
 }
 

@@ -406,3 +406,13 @@ test('retient le montant écrit seulement sur le bouton', async () => {
     expect(shop.visits).toHaveLength(1);
   });
 });
+
+test('panneau fermé extérieur : le clic retient le prix si le champ est désactivé et le panneau inerte', async () => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/fiche/tasse-panneau-ferme');
+    await enableShop(context, worker, tab);
+    await expect(tab.locator('input[type=password]')).toBeDisabled();
+    await tab.getByRole('button', { name: 'Ajouter au panier • 10,99€' }).click();
+    await expect.poll(async () => (await storedRecords(worker))[0]?.original.measures.price).toBe('10.99 EUR');
+  });
+});
