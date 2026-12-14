@@ -438,11 +438,13 @@ describe('complete delivery and return statements (synthetic DOMs)', () => {
   test.each([
     '<div><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></div>',
     '<article><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></article>',
+    '<footer><div><p>Théière</p><p>Livraison offerte dès 30 €</p></div></footer>',
     '<footer><article><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></article></footer>',
     '<header><p>Livraison en 48h pour le vendeur voisin</p></header>',
     '<footer><div><h3>Vendeur partenaire</h3><div><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></div></div></footer>',
   ])('does not attribute an unproven global statement: %s', outside => {
     const result = capture(page('', outside));
+    expect(result).not.toHaveProperty('shippingOffer');
     expect(result).not.toHaveProperty('deliveryTime');
     expect(result).not.toHaveProperty('returns');
   });

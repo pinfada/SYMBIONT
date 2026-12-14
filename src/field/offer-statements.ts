@@ -59,7 +59,9 @@ export function unknownFollowing(element: Element, read: (element: Element) => s
 
 // Only explicit shop-wide landmarks/reassurance strips. Arbitrary nearby prose,
 // product descriptions, recommendation cards and third-party offers are not global.
-const shopStrip = 'header,footer,[role="banner"],.reassurance,.woocommerce-store-notice,.page-bottom .jy_reassurance_default';
+const landmark = 'header,footer,[role="banner"]';
+const reassurance = '.reassurance,.woocommerce-store-notice,.page-bottom .jy_reassurance_default';
+const shopStrip = landmark + ',' + reassurance;
 const productBoundary = 'article,form,main,aside,[itemscope][itemtype*="Product"]';
 
 export function shopStatements(root: ParentNode, scope: Element, contexts: Element[], read: (element: Element) => string): string[] {
@@ -73,6 +75,14 @@ export function shopStatements(root: ParentNode, scope: Element, contexts: Eleme
     if (statementStart(text) && !element.querySelector(`button,[role="button"],h1,h2,input,select,${productBoundary}`) && !independentStatements(element, read)) {
       // Invalid statements still participate in ambiguity; no shorter fallback.
       statements.push(unknownFollowing(element, read) ? statementText(text) + ' [qualification inconnue]' : statementText(text));
+      return;
+    }
+    // A generic footer can contain other products under plain text titles.
+    // Only descend into a declared shop notice inside a mixed landmark.
+    if (element.matches(landmark) && !element.matches(reassurance)) {
+      for (const notice of Array.from(element.querySelectorAll(reassurance))) {
+        if (!notice.closest(productBoundary)) walk(notice);
+      }
       return;
     }
     for (const child of Array.from(element.children)) walk(child);
