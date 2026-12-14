@@ -215,3 +215,20 @@ test('permission revocation drops session intent and retained authorization', as
   await worker.permissionsAdded();
   expect(api.scripting.executeScript).not.toHaveBeenCalled();
 });
+
+test('tracking is absent from session intent, retained URL and the only replay request', async () => {
+  const page = url + '?utm_source=special-newsletter&fbclid=private-click';
+  api.tabs.get.mockResolvedValue({ ...content.tab, url: page });
+  api.permissions.contains.mockResolvedValue(false);
+  await worker.handle({ type: 'PT_PREPARE', tabId: 12 }, extension);
+  expect((await ledger.pendingActivation())?.url).toBe(url);
+  api.permissions.contains.mockResolvedValue(true);
+  await worker.permissionsAdded();
+  const reply = await worker.handle({ type: 'PT_CAPTURE', measures }, { ...content, url: page, tab: { ...content.tab, url: page } });
+  expect(reply.ok).toBe(true);
+  const [record] = await ledger.list();
+  expect(record.url).toBe(url);
+  expect(request).not.toHaveBeenCalled();
+  await worker.handle({ type: 'PT_FETCH', id: record.id }, extension);
+  expect(request.mock.calls[0][0]).toBe(url);
+});

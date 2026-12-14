@@ -228,3 +228,13 @@ test('une baisse mesurée reste visible sans entrer dans le nombre de promesses 
   expect(document.querySelector('#records')!.textContent).toContain('39 EUR');
   expect(document.querySelector('#active-shops')!.textContent).toContain('Aucune collecte active');
 });
+
+test('les explications sont dépliées à la première ouverture et repliées à la suivante', async () => {
+  localStorage.clear();
+  await mountPopup();
+  expect(document.querySelector<HTMLDetailsElement>('.welcome')!.open).toBe(true);
+  document.body.innerHTML = readFileSync(join(__dirname, '../popup.html'), 'utf8');
+  await mountPopup();
+  expect(document.querySelector<HTMLDetailsElement>('.welcome')!.open).toBe(false);
+  localStorage.clear();
+});

@@ -1,4 +1,4 @@
-import { allowedPage } from './extract';
+import { allowedPage, captureUrl } from './url';
 import { Ledger } from './ledger';
 
 export const MAX_HTML_BYTES = 1_000_000;
@@ -7,7 +7,7 @@ const FETCH_TIMEOUT_MS = 12_000;
 type Reply = { ok: true; [key: string]: unknown } | { ok: false; error: string };
 
 function safeUrl(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 2048 && allowedPage(value);
+  return typeof value === 'string' && allowedPage(value);
 }
 function permissionPattern(origin: string): string {
   const url = new URL(origin);
@@ -87,7 +87,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
   }
   async function enable(tabId: number, expectedUrl?: string): Promise<void> {
     const tab = await api.tabs.get(tabId);
-    if (!normalTab(tab) || !tab.active || (expectedUrl && tab.url !== expectedUrl)) throw new Error('Onglet modifié, inactif, privé ou exclu.');
+    if (!normalTab(tab) || !tab.active || (expectedUrl && captureUrl(tab.url!) !== expectedUrl)) throw new Error('Onglet modifié, inactif, privé ou exclu.');
     const origin = new URL(tab.url!).origin;
     if (!await granted(origin)) throw new Error('Permission de cette boutique non accordée.');
     await ledger.consent(origin);
@@ -103,7 +103,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
     if (Date.now() - pending.at > 120_000 || Date.now() < pending.at) { await ledger.prepare(null); return; }
     let tab: chrome.tabs.Tab;
     try { tab = await api.tabs.get(pending.tabId); } catch { await ledger.prepare(null); return; }
-    if (!normalTab(tab) || !tab.active || tab.url !== pending.url || new URL(tab.url!).origin !== pending.origin) { await ledger.prepare(null); return; }
+    if (!normalTab(tab) || !tab.active || captureUrl(tab.url!) !== pending.url || new URL(tab.url!).origin !== pending.origin) { await ledger.prepare(null); return; }
     if (!await granted(pending.origin)) return;
     await enable(pending.tabId, pending.url);
     await ledger.prepare(null);
@@ -111,7 +111,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
   async function capture(sender: chrome.runtime.MessageSender, measures: unknown): Promise<Reply> {
     if (sender.id !== api.runtime.id || sender.frameId !== 0 || !sender.tab || !normalTab(sender.tab)
       || sender.url !== sender.tab.url || (sender.documentLifecycle && sender.documentLifecycle !== 'active')) throw new Error('Capture non autorisée.');
-    const url = sender.tab.url!;
+    const url = captureUrl(sender.tab.url!)!;
     if (sender.origin && sender.origin !== new URL(url).origin) throw new Error('Origine de capture invalide.');
     // Chrome attests the sender context at send time. An engagement may already
     // have navigated this tab by the time the worker processes the message.
@@ -126,7 +126,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
     inFlight.add(controller);
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      if (!safeUrl(row.url) || !await registered(new URL(row.url).origin) || controller.signal.aborted) throw new Error('Page exclue ou permission retirée.');
+      if (captureUrl(row.url) !== row.url || !await registered(new URL(row.url).origin) || controller.signal.aborted) throw new Error('Page exclue ou permission retirée.');
       const response = await request(row.url, {
         method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
         referrer: '', referrerPolicy: 'no-referrer', headers: { Accept: 'text/html' }, signal: controller.signal,
@@ -163,7 +163,7 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
             else {
               const tab = await api.tabs.get(msg.tabId as number);
               if (!normalTab(tab) || !tab.active) throw new Error('Onglet inactif, privé ou exclu.');
-              await ledger.prepare({ tabId: msg.tabId as number, url: tab.url!, origin: new URL(tab.url!).origin, at: Date.now() });
+              await ledger.prepare({ tabId: msg.tabId as number, url: captureUrl(tab.url!)!, origin: new URL(tab.url!).origin, at: Date.now() });
               await completePending();
             }
             return { ok: true };

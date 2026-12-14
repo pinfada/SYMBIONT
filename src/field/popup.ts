@@ -74,6 +74,13 @@ function dateText(value: string): string {
 }
 
 export async function mountPopup(): Promise<void> {
+  const welcome = document.querySelector<HTMLDetailsElement>('.welcome');
+  if (welcome) {
+    try {
+      welcome.open = localStorage.getItem('pt_welcome_seen') !== '1';
+      localStorage.setItem('pt_welcome_seen', '1');
+    } catch { welcome.open = true; }
+  }
   const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
   const status = get('status');
   const enable = get<HTMLButtonElement>('enable-site');
