@@ -91,6 +91,8 @@ test('changed is not unkept: only established adverse price, fee or cancellation
 test('compares extracted shipping fee labels and free shipping factually in French', () => {
   expect(compareMeasures({ product: 'A', fees: 'Livraison gratuite' }, { product: 'A', fees: 'Frais de livraison : 4.90 EUR' }, 0))
     .toMatchObject({ status: 'changed', reason: expect.stringContaining('Frais') });
+  expect(compareMeasures({ product: 'A', fees: 'Livraison gratuite' }, { product: 'A', fees: 'Livraison : 4.90 EUR' }, 0)).toMatchObject({ status: 'changed', unkept: true });
+  expect(compareMeasures({ product: 'A', fees: 'Livraison gratuite' }, { product: 'A', fees: 'Frais de retour : 4.90 EUR' }, 0).status).toBe('unknown');
   expect(compareMeasures({ product: 'A', fees: 'Frais de livraison : 0 EUR' }, { product: 'A', fees: 'Frais de livraison : 4.90 EUR' }, 0).status).toBe('changed');
   expect(compareMeasures({ product: 'A', fees: 'Frais de livraison : 4.90 EUR' }, { product: 'A', fees: 'Frais de livraison : 4,90 EUR' }, 0).status).toBe('same');
   expect(compareMeasures({ product: 'A', fees: 'Sans frais' }, { product: 'A', fees: 'Frais de service : 4.90 EUR' }, 0).status).toBe('changed');

@@ -47,10 +47,10 @@ function fee(value: string): { value: number; currency: string; kind: string } |
   const text = value.toLowerCase().replace(/[.!]$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   if (/^(?:livraison gratuite|free shipping)$/.test(text)) return { value: 0, currency: '', kind: 'livraison' };
   if (/^(?:sans frais|aucun frais)$/.test(text)) return { value: 0, currency: '', kind: 'explicitly-free' };
-  const label = /^(?:frais(?: de (livraison|service|dossier|reservation))?|shipping|delivery fee)\s*:\s*/.exec(text);
+  const label = /^(?:frais(?: de (livraison|service|dossier|reservation|retour))?|livraison|shipping|delivery fee)\s*:\s*/.exec(text);
   const parsed = amount(label ? text.slice(label[0].length) : value);
   if (!parsed) return undefined;
-  return { ...parsed, kind: label ? label[1] || (/shipping|delivery/.test(label[0]) ? 'livraison' : 'all') : 'all' };
+  return { ...parsed, kind: label ? label[1] || (/livraison|shipping|delivery/.test(label[0]) ? 'livraison' : 'all') : 'all' };
 }
 
 function seconds(value: string | undefined): number | undefined {
