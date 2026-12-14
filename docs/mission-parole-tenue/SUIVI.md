@@ -166,3 +166,11 @@ Avec JavaScript actif, cinq clics sur le bouton d’origine ont pu être attest�
 Ces empreintes sont calculées sur l’appareil à partir de l’adresse, de la date et des mesures. Elles permettent de rapprocher les lignes du carnet et les pièces de cet essai.
 
 </details>
+
+## Dernière nuit avant la décision de terrain
+
+Le propriétaire a validé la 1.0.3 sous Windows sur la boutique fictive et reproduit le défaut de libellé chez Boulanger. Darty, Fnac et Leroy Merlin ont également opposé un HTTP 403 au navigateur piloté sur sa connexion domestique. Ces trois sites sont exclus des essais de cette nuit.
+
+Avant choix des nouveaux sites, la piste extraction travaille sur les copies déjà reçues et des cas contrôlés. L’exception des panneaux de connexion fera l’objet d’un commit retirable et d’une relecture Claude. La piste registre précise les raisons d’indétermination. La piste navigateur reproduit une fermeture ordinaire de newsletter et prépare un passage unique avec JavaScript actif. L’intégration prépare la notice, la fiche quotidienne et le message d’envoi, puis vérifie la même archive que celle utilisée pour la mesure. Deux cycles de correction au plus par point.
+
+Les trois chiffres auront pour dénominateur les dix nouvelles boutiques. Le premier compte un prix conservé au clic, le deuxième au moins une condition ou un montant de frais attribuable au même produit et comparable entre les deux lectures, le troisième un statut final identique ou écart mesuré. Les captures avec conditions seulement au clic seront précisées séparément. La sélection des fiches et toute reconnaissance de ces nouvelles boutiques commencent après gel du paquet. Un refus est consigné sans nouvel essai. Aucune modification du produit après le début de la mesure.
