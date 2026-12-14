@@ -394,7 +394,7 @@ test('une hausse du seuil de port offert conserve la région et le prix du produ
   });
 });
 
-test('retient le montant écrit seulement sur le bouton lorsque le panneau extérieur est inaccessible', async () => {
+test('retient le montant écrit seulement sur le bouton', async () => {
   await inShop(async (context, worker, tab, shop) => {
     await tab.goto(shop.origin + '/fiche/tasse');
     await enableShop(context, worker, tab);

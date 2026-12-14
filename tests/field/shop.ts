@@ -38,8 +38,6 @@ export async function openShop() {
     if (sensitiveCase) { res.end(sensitiveCase.html); return; }
     if (path === '/fiche/tasse') {
       res.end(`<!doctype html><html lang="fr"><title>Tasse de voyage</title><link rel="icon" href="data:,">
-        <header><aside inert aria-hidden="true" style="opacity:0;pointer-events:none">
-          <form><input type="password" disabled></form></aside></header>
         <main><section><h1>Tasse de voyage</h1><p>Livraison gratuite</p>
         <button type="button">Ajouter au panier • 10,99€</button></section></main></html>`);
       return;
