@@ -159,11 +159,22 @@ test('one exact explicit fetch with no credentials, redirect, referrer or cache;
   expect(await worker.handle({ type: 'PT_FETCH', id: 'unvisited' }, extension)).toMatchObject({ ok: false });
 });
 
-test.each(['network', 'mime', 'length', 'stream', 'redirect', 'status'])('fetch failure %s persists unknown and consumes attempt', async failure => {
+test.each([
+  ['network', 'Échec de la requête ; cause réseau inconnue.'],
+  ['mime', 'Le type de la réponse n’est pas HTML ; aucune mesure extraite.'],
+  ['length', 'La réponse dépasse la limite de 1 000 000 octets ; aucune mesure extraite.'],
+  ['stream', 'La réponse dépasse la limite de 1 000 000 octets ; aucune mesure extraite.'],
+  ['redirect', 'La réponse ne correspond pas à la page exacte ; aucune mesure extraite.'],
+  ['status', 'Réponse HTTP 403 non OK ; aucune mesure extraite.'],
+  ['charset', 'L’encodage de la réponse n’est pas pris en charge ; aucune mesure extraite.'],
+  ['empty', 'La réponse est vide ; aucune mesure extraite.'],
+])('fetch failure %s persists its factual reason and consumes attempt', async (failure, reason) => {
   await ledger.consent('https://shop.example');
   const row = await ledger.capture(url, measures);
   const response = htmlResponse();
-  if (failure === 'network') request.mockRejectedValue(new Error('secret remote detail'));
+  if (failure === 'network') request.mockRejectedValue(new Error('secret remote detail https://private.example/?token=secret'));
+  if (failure === 'charset') request.mockResolvedValue(htmlResponse('x', { 'content-type': 'text/html;charset=iso-8859-1' }));
+  if (failure === 'empty') request.mockResolvedValue({ ...response, body: null });
   if (failure === 'mime') request.mockResolvedValue(htmlResponse('{}', { 'content-type': 'application/json' }));
   if (failure === 'length') request.mockResolvedValue(htmlResponse('x', { 'content-length': String(MAX_HTML_BYTES + 1) }));
   if (failure === 'stream') request.mockResolvedValue(htmlResponse('x'.repeat(MAX_HTML_BYTES + 1)));
@@ -171,7 +182,7 @@ test.each(['network', 'mime', 'length', 'stream', 'redirect', 'status'])('fetch 
   if (failure === 'status') request.mockResolvedValue({ ...response, ok: false, status: 403 });
   expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toMatchObject({ ok: false });
   if (failure === 'status') expect((await ledger.list())[0]?.check).toMatchObject({ httpStatus: 403, status: 'unknown' });
-  expect((await ledger.list())[0]?.check?.status).toBe('unknown');
+  expect((await ledger.list())[0]?.check).toMatchObject({ status: 'unknown', reason });
   expect(JSON.stringify(await ledger.list())).not.toContain('secret remote detail');
   expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toMatchObject({ ok: false });
   expect(request).toHaveBeenCalledTimes(1);
@@ -232,4 +243,44 @@ test('tracking is absent from session intent, retained URL and the only replay r
   expect(request).not.toHaveBeenCalled();
   await worker.handle({ type: 'PT_FETCH', id: record.id }, extension);
   expect(request.mock.calls[0][0]).toBe(url);
+});
+
+test('invalid UTF-8 is distinguished from stream failure without retaining decoder details', async () => {
+  await ledger.consent('https://shop.example');
+  const row = await ledger.capture(url, measures);
+  const cancel = jest.fn(async () => undefined);
+  const releaseLock = jest.fn();
+  request.mockResolvedValue({ ...htmlResponse(), body: { getReader: () => ({
+    read: async () => ({ done: false, value: new Uint8Array([0xc3, 0x20]) }), cancel, releaseLock,
+  }) } });
+  const reason = 'La réponse contient du texte UTF-8 invalide ; aucune mesure extraite.';
+  expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toEqual({ ok: false, error: reason });
+  expect((await ledger.list())[0]?.check).toMatchObject({ status: 'unknown', httpStatus: 200, reason });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(releaseLock).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+test('a rejected stream is an unknown network cause even if its message mimics a known diagnostic', async () => {
+  await ledger.consent('https://shop.example');
+  const row = await ledger.capture(url, measures);
+  request.mockResolvedValue({ ...htmlResponse(), body: { getReader: () => ({
+    read: async () => { throw new Error('La réponse dépasse la limite de 1 000 000 octets ; aucune mesure extraite. secret'); },
+    cancel: async () => undefined, releaseLock: jest.fn(),
+  }) } });
+  const reason = 'Échec de la requête ; cause réseau inconnue.';
+  expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toEqual({ ok: false, error: reason });
+  expect((await ledger.list())[0]?.check).toMatchObject({ status: 'unknown', httpStatus: 200, reason });
+  expect(JSON.stringify(await ledger.list())).not.toContain('secret');
+});
+
+test('streamed UTF-8 crossing chunk boundaries remains readable', async () => {
+  await ledger.consent('https://shop.example');
+  const row = await ledger.capture(url, measures);
+  const chunks = [new Uint8Array([0xc3]), new Uint8Array([0xa9])];
+  request.mockResolvedValue({ ...htmlResponse(), body: { getReader: () => ({
+    read: async () => chunks.length ? { done: false, value: chunks.shift() } : { done: true },
+    cancel: async () => undefined, releaseLock: jest.fn(),
+  }) } });
+  expect(await worker.handle({ type: 'PT_FETCH', id: row.id }, extension)).toEqual({ ok: true, html: 'é' });
 });

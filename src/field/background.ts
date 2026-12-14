@@ -18,28 +18,38 @@ function normalTab(tab: chrome.tabs.Tab): boolean {
 }
 function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Opération indisponible.'; }
 
+// Only these locally constructed failures may expose their fixed wording.
+class FetchFailure extends Error {}
+const tooLarge = 'La réponse dépasse la limite de 1 000 000 octets ; aucune mesure extraite.';
+
 async function boundedHtml(response: Response): Promise<string> {
-  if (!response.ok) throw new Error(`Réponse HTTP ${response.status} ; constat inconnu.`);
+  if (!response.ok) throw new FetchFailure(`Réponse HTTP ${response.status} non OK ; aucune mesure extraite.`);
   const type = response.headers.get('content-type') || '';
-  if (!/^text\/html(?:\s*;|\s*$)/i.test(type)) throw new Error('La réponse ne contient pas de HTML exploitable.');
+  if (!/^text\/html(?:\s*;|\s*$)/i.test(type)) throw new FetchFailure('Le type de la réponse n’est pas HTML ; aucune mesure extraite.');
   const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(type)?.[1]?.toLowerCase();
-  if (charset && !['utf-8', 'utf8', 'us-ascii'].includes(charset)) throw new Error('Encodage de la réponse non pris en charge.');
+  if (charset && !['utf-8', 'utf8', 'us-ascii'].includes(charset)) throw new FetchFailure('L’encodage de la réponse n’est pas pris en charge ; aucune mesure extraite.');
   const declared = response.headers.get('content-length');
-  if (declared && (!/^\d+$/.test(declared) || Number(declared) > MAX_HTML_BYTES)) throw new Error('Réponse trop volumineuse.');
-  if (!response.body) throw new Error('Réponse vide.');
+  if (declared && !/^\d+$/.test(declared)) throw new FetchFailure('La taille annoncée de la réponse est invalide ; aucune mesure extraite.');
+  if (declared && Number(declared) > MAX_HTML_BYTES) throw new FetchFailure(tooLarge);
+  if (!response.body) throw new FetchFailure('La réponse est vide ; aucune mesure extraite.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let bytes = 0;
   let html = '';
+  const decode = (chunk?: Uint8Array) => {
+    try { return decoder.decode(chunk, { stream: chunk !== undefined }); }
+    catch { throw new FetchFailure('La réponse contient du texte UTF-8 invalide ; aucune mesure extraite.'); }
+  };
   try {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
-      if (bytes > MAX_HTML_BYTES) throw new Error('Réponse trop volumineuse.');
-      html += decoder.decode(chunk.value, { stream: true });
+      if (bytes > MAX_HTML_BYTES) throw new FetchFailure(tooLarge);
+      html += decode(chunk.value);
     }
-    html += decoder.decode();
+    html += decode();
+    if (!bytes) throw new FetchFailure('La réponse est vide ; aucune mesure extraite.');
     return html;
   } catch (error) {
     await reader.cancel().catch(() => undefined);
@@ -127,21 +137,23 @@ export function createFieldWorker(api: typeof chrome, ledger: Ledger, request: t
     let httpStatus: number | undefined;
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      if (captureUrl(row.url) !== row.url || !await registered(new URL(row.url).origin) || controller.signal.aborted) throw new Error('Page exclue ou permission retirée.');
+      if (captureUrl(row.url) !== row.url || !await registered(new URL(row.url).origin) || controller.signal.aborted) throw new FetchFailure('Page exclue ou permission retirée ; aucune requête envoyée.');
       const response = await request(row.url, {
         method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
         referrer: '', referrerPolicy: 'no-referrer', headers: { Accept: 'text/html' }, signal: controller.signal,
       });
       if (response.status >= 100 && response.status <= 599) httpStatus = response.status;
-      if (response.redirected || response.url !== row.url) throw new Error('La réponse ne correspond pas à la page exacte.');
+      if (response.redirected || response.url !== row.url) throw new FetchFailure('La réponse ne correspond pas à la page exacte ; aucune mesure extraite.');
       const html = await boundedHtml(response);
-      if (generation !== started || controller.signal.aborted || !await registered(new URL(row.url).origin)) throw new Error('Vérification interrompue.');
+      if (generation !== started || controller.signal.aborted || !await registered(new URL(row.url).origin)) throw new FetchFailure('Vérification interrompue ; aucun constat disponible.');
       await ledger.finishFetch(id, httpStatus);
       return { ok: true, html };
-    } catch {
+    } catch (error) {
+      const reason = error instanceof FetchFailure ? error.message
+        : controller.signal.aborted ? 'Vérification interrompue ; aucun constat disponible.'
+        : 'Échec de la requête ; cause réseau inconnue.';
       controller.abort();
-      // Do not retain remote error text (it may contain URL parameters or personal data).
-      const reason = 'Page inaccessible, réponse non exploitable ou permission retirée ; constat inconnu.';
+      // Never retain remote error text, headers or URLs from a rejected request.
       await ledger.failFetch(id, reason, httpStatus).catch(() => undefined); // A concurrent clear must stay empty.
       return { ok: false, error: reason };
     } finally { clearTimeout(timeout); inFlight.delete(controller); }
