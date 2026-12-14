@@ -54,7 +54,7 @@ function fee(value: string): { value: number; currency: string; kind: string } |
 }
 
 type ConditionField = 'shippingOffer' | 'deliveryTime' | 'returns';
-const conditionLabels = { shippingOffer: 'Seuil de port offert', deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement' };
+const conditionLabels = { shippingOffer: 'Condition de port offert', deliveryTime: 'Délai de livraison annoncé', returns: 'Retour ou remboursement' };
 
 /** A change in the carrier, region, unit, or other qualifier breaks comparability.
  * Only the threshold or the stated duration may vary within a comparable pair. */
@@ -71,10 +71,12 @@ function compareCondition(key: ConditionField, before: string, after: string) {
   const a = parse(before), b = parse(after);
   if (a.frame !== b.frame || a.numbers.length !== b.numbers.length) return undefined;
   const changed = a.numbers.some((n, i) => n !== b.numbers[i]);
-  const sign = key === 'returns' ? -1 : 1;
-  const shifts = a.numbers.map((n, i) => sign * (b.numbers[i]! - n));
+  // A refund processing time differs from the window for exercising a return.
+  // Keep different refund wording as a measured change without assigning fault.
+  if (key === 'returns') return { changed, adverse: false };
+  const shifts = a.numbers.map((n, i) => b.numbers[i]! - n);
   // A range that starts later yet retains its upper bound does not establish a
-  // worse deadline. For returns we compare only a single, explicit window.
+  // worse deadline.
   const adverse = shifts.length === 1 ? shifts[0]! > 0
     : key === 'deliveryTime' && shifts.length === 2 && shifts[0]! >= 0 && shifts[1]! > 0;
   return { changed, adverse };
@@ -252,14 +254,14 @@ export class Ledger {
       const row = this.record(s, id);
       if (row.attempt !== 'pending') throw new Error('Vérification indisponible.');
       row.attempt = 'ready';
-      row.check = { at: new Date(this.clock()).toISOString(), httpStatus, status: 'unknown', reason: 'Réponse reçue ; mesures non encore extraites.' };
+      row.check = { at: new Date(this.clock()).toISOString(), ...(httpStatus !== undefined && { httpStatus }), status: 'unknown', reason: 'Réponse reçue ; mesures non encore extraites.' };
     });
   }
   failFetch(id: string, reason: string, httpStatus?: number): Promise<void> {
     return this.transaction(s => {
       const row = this.record(s, id);
       row.attempt = 'done';
-      row.check = { at: new Date(this.clock()).toISOString(), httpStatus, status: 'unknown', reason };
+      row.check = { at: new Date(this.clock()).toISOString(), ...(httpStatus !== undefined && { httpStatus }), status: 'unknown', reason };
     });
   }
   check(id: string, input: unknown): Promise<PromiseRecord> {
@@ -269,7 +271,7 @@ export class Ledger {
       const measures = cleanMeasures(input);
       const comparison = compareMeasures(row.original.measures, measures, Date.parse(row.check.at) - Date.parse(row.original.at),
         row.attemptStartedAt ? Math.max(0, Date.parse(row.check.at) - Date.parse(row.attemptStartedAt)) : 0);
-      row.check = { ...await snapshot(row.url, row.check.at, measures), httpStatus: row.check.httpStatus, ...comparison };
+      row.check = { ...await snapshot(row.url, row.check.at, measures), ...(row.check.httpStatus !== undefined && { httpStatus: row.check.httpStatus }), ...comparison };
       row.attempt = 'done';
       return publicRecord(row);
     });

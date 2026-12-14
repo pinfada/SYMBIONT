@@ -174,5 +174,6 @@ test('compares dated delivery wording within one mode and does not infer a deliv
   expect(compare('Livraison en 48h', 'Livraison en 72h')).toMatchObject({ status: 'changed', unkept: true });
   expect(compare('Livraison en 48h', 'Livraison en 48 jours')).toMatchObject({ status: 'unknown', unkept: false });
   expect(compare('Mondial Relay : Livraison en 5 à 6 jours ouvrés en France.', 'Mondial Relay : Livraison en 3 à 5 jours ouvrés en France.')).toMatchObject({ status: 'changed', unkept: false });
+  expect(compareMeasures({ product: 'A', returns: 'Remboursement sous 30 jours' }, { product: 'A', returns: 'Remboursement sous 14 jours' }, 0)).toMatchObject({ status: 'changed', unkept: false });
   expect(compareMeasures({ product: 'A', returns: 'Satisfait ou remboursé' }, { product: 'A' }, 0)).toMatchObject({ status: 'unknown', unkept: false });
 });
