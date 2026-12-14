@@ -256,7 +256,10 @@ async function replayOnce(context, notebook, gate, workerGate, record, out, chec
   if (context.serviceWorkers().some(worker => !worker.url().startsWith('chrome-extension://'))) throw stopMerchant('Worker marchand encore présent.');
   await notebook.reload();
   const button = notebook.getByRole('button', { name: 'Revérifier une fois', exact: true });
-  if (await button.count() !== 1) throw Error('Revérification ambiguë : pas de clic.');
+  replay.initialButtonCount = await button.count();
+  await button.waitFor({ state: 'visible', timeout: 10000 });
+  replay.readyButtonCount = await button.count();
+  if (replay.readyButtonCount !== 1) throw Error('Revérification ambiguë : pas de clic.');
   await button.click({ trial: true });
   replay.merchantTabsClosedAt = new Date().toISOString();
   assertIsolated(gate, result.isolation);
