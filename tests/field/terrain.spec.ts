@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openShop } from './shop';
+import { openShop, sensitiveCases } from './shop';
+import { variants } from './variants';
 
 async function openProfile(dir: string, netLog: string) {
   const extension = path.resolve(process.env.FIELD_EXTENSION_DIR || 'dist');
@@ -22,7 +23,7 @@ async function openProfile(dir: string, netLog: string) {
 
 // Le vrai popup n'est pas un onglet Playwright. CDP actionne le bouton de la
 // barre Chrome, puis le bouton de consentement du popup effectivement affiché.
-async function enableShop(context: BrowserContext, worker: Worker, tab: Page) {
+async function enableShop(context: BrowserContext, worker: Worker, tab: Page, inspectWelcome = false) {
   const id = new URL(worker.url()).host;
   const browser = await context.browser()!.newBrowserCDPSession();
   try {
@@ -60,6 +61,7 @@ async function enableShop(context: BrowserContext, worker: Worker, tab: Page) {
       return response;
     }
     await expect.poll(() => evaluate("document.querySelector('#enable-site:not(:disabled)')?.getClientRects().length")).toBeTruthy();
+    if (inspectWelcome) expect.soft(await evaluate("document.querySelector('details.welcome')?.open")).toBe(true);
     await evaluate("document.querySelector('#enable-site').click()", true);
     // Selon la version de Chromium, le popup se ferme ou reste ouvert derrière
     // la boîte native. Le registre doit activer la boutique dans les deux cas.
@@ -166,3 +168,179 @@ for (const pass of [1, 2]) {
     });
   });
 }
+
+// Valeurs attendues indépendantes de l'extracteur : le panier vaut son total,
+// pas le premier article ni les frais. La fiche classique ne promet aucun retour.
+const usual = {
+  price: '49.90 EUR', crossedPrice: '79.90 EUR', product: 'Casque Atelier',
+  fees: 'Frais de livraison : 0 EUR', terms: 'Annulation gratuite sous 14 jours',
+};
+const variantCases = {
+  temoin: { button: 'Commander', measures: usual },
+  utm: { button: 'Commander', measures: usual },
+  'connexion-masquee': { button: 'Commander', measures: usual },
+  'ajouter-au-panier': { button: 'Ajouter au panier', measures: usual },
+  'passer-la-commande': { button: 'Passer la commande', measures: usual },
+  'valider-et-payer': { button: 'Valider et payer', measures: usual },
+  'paiement-securise': { button: 'Procéder au paiement', measures: usual },
+  'panier-deux-articles': { button: 'Commander', measures: {
+    price: '59.80 EUR', fees: 'Livraison gratuite', terms: 'Annulation gratuite sous 14 jours',
+  } },
+  'mise-en-page-tableau': { button: 'Payer 54,80 €', measures: {
+    price: '54.80 EUR', fees: 'Livraison : 4.90 EUR', terms: 'Retour gratuit pendant 30 jours',
+  } },
+  'fiche-produit-classique': { button: 'Acheter maintenant', measures: {
+    price: '49.90 EUR', crossedPrice: '79.90 EUR', fees: 'Livraison gratuite',
+  } },
+};
+type Captured = {
+  url: string;
+  original: { at: string; hash: string; measures: Record<string, string> };
+  check?: { status: string; unkept?: boolean; measures?: Record<string, string> };
+};
+async function storedRecords(worker: Worker): Promise<Captured[]> {
+  return worker.evaluate(async () => (await chrome.storage.local.get('pt_ledger_v1')).pt_ledger_v1?.records || []);
+}
+async function extensionStorage(worker: Worker) {
+  return worker.evaluate(async () => ({
+    local: await chrome.storage.local.get(null), session: await chrome.storage.session.get(null),
+    sync: await chrome.storage.sync.get(null),
+  }));
+}
+const tracking = /utm_|newsletter|gclid|fbclid|secret-fixture/i;
+
+for (const name of Object.keys(variantCases) as (keyof typeof variantCases)[]) {
+  test('variante PJ · ' + name, async ({}, info) => {
+    await inShop(async (context, worker, tab, shop) => {
+      const fixture = variants[name];
+      const expected = variantCases[name];
+      // Autoriser depuis une page neutre : les exclusions de capture doivent
+      // encore fonctionner lorsque toute l'origine a déjà été consentie.
+      await tab.goto(shop.origin + '/lecture/autorisation');
+      await enableShop(context, worker, tab, name === 'temoin');
+      const cleanUrl = shop.origin + '/v/' + name;
+      await tab.goto(cleanUrl + ('query' in fixture ? fixture.query : ''));
+      const button = tab.getByRole('button', { name: expected.button, exact: true });
+      await expect(button).toBeVisible();
+      expect(await storedRecords(worker)).toEqual([]);
+      // Observation seule du clic réel, sans modifier le HTML ni envoyer PT_CAPTURE.
+      await tab.evaluate(() => document.addEventListener('click', event => {
+        (window as any).__fieldClick = { trusted: event.isTrusted, text: (event.target as Element).textContent };
+      }, { once: true }));
+      await button.click();
+      expect(await tab.evaluate(() => (window as any).__fieldClick)).toEqual({ trusted: true, text: expected.button });
+      await expect.configure({ soft: true }).poll(async () => (await storedRecords(worker)).length, { timeout: 2500 }).toBe(1);
+      const records = await storedRecords(worker);
+      await info.attach('capture-' + name, { body: JSON.stringify(records, null, 2), contentType: 'application/json' });
+      expect.soft(JSON.stringify(await extensionStorage(worker))).not.toMatch(tracking);
+      if (records.length !== 1) return; // Échec déjà relevé ; les autres cas restent exécutés.
+      const record = records[0];
+      expect.soft(record.url).toBe(cleanUrl);
+      expect.soft(record.original.hash).toMatch(/^[a-f0-9]{64}$/);
+      expect.soft(Number.isFinite(Date.parse(record.original.at))).toBe(true);
+      for (const [key, value] of Object.entries(expected.measures)) {
+        expect.soft(record.original.measures[key], name + ' · ' + key).toBe(value);
+      }
+      if (name === 'fiche-produit-classique') {
+        expect.soft(record.original.measures.terms).toBeUndefined();
+        expect.soft(JSON.stringify(record)).not.toMatch(/Câble|\b9\.90 EUR/);
+      }
+      if (name === 'panier-deux-articles' || name === 'mise-en-page-tableau') {
+        expect.soft(record.original.measures.price).not.toBe('49.90 EUR');
+        expect.soft(record.original.measures.price).not.toBe('9.90 EUR');
+        expect.soft(record.original.measures.price).not.toBe('4.90 EUR');
+      }
+      const popup = await openNotebook(context, worker);
+      if (name === 'temoin') {
+        // Même document que le popup, avec sa largeur réelle et une hauteur de
+        // 600 px. Aucun scrollTo/scrollIntoView ne doit masquer un débordement.
+        await popup.setViewportSize({ width: 440, height: 600 });
+        await expect(popup.locator('details.welcome')).toHaveJSProperty('open', false);
+        for (const selector of ['#site-title', '#enable-site', '#notebook-title', '#summary']) {
+          const item = popup.locator(selector);
+          await expect(item).toBeVisible();
+          const bounds = await item.boundingBox();
+          expect(bounds, selector).not.toBeNull();
+          expect(bounds!.y, selector).toBeGreaterThanOrEqual(0);
+          expect(bounds!.y + bounds!.height, selector).toBeLessThanOrEqual(600);
+        }
+        const management = popup.locator('details').filter({ has: popup.getByText('Gérer les boutiques autorisées', { exact: true }) });
+        await expect(management).toHaveJSProperty('open', false);
+        await expect(management).toContainText('La permission Chrome couvre cet hôte');
+      }
+      await expect(popup.locator('#records article')).toHaveCount(1);
+      const beforeReplay = shop.visits.length;
+      await context.addCookies([{ name: 'suivi', value: 'newsletter', url: shop.origin }]);
+      await popup.getByRole('button', { name: 'Revérifier une fois', exact: true }).click();
+      await expect(popup.getByRole('button', { name: 'Revérification effectuée', exact: true })).toBeDisabled();
+      await expect.poll(async () => (await storedRecords(worker))[0]?.check).toBeTruthy();
+      const replay = shop.visits.slice(beforeReplay);
+      expect.soft(replay).toEqual([{ method: 'GET', path: '/v/' + name, cookie: undefined, referer: undefined }]);
+      expect.soft(JSON.stringify(replay)).not.toMatch(tracking);
+      const checked = (await storedRecords(worker))[0];
+      if (checked.check?.status === 'unknown') {
+        expect.soft(checked.check.unkept).not.toBe(true);
+        // Une page recomposée peut être impossible à attribuer au clic d'origine.
+        // Tout champ effectivement retenu doit néanmoins être juste.
+        for (const [key, value] of Object.entries(expected.measures)) {
+          if (checked.check.measures?.[key] !== undefined) {
+            expect.soft(checked.check.measures[key], name + ' · rejeu indéterminé · ' + key).toBe(value);
+          }
+        }
+      } else {
+        expect.soft(checked.check?.status).toBe('same');
+        for (const [key, value] of Object.entries(expected.measures)) {
+          expect.soft(checked.check?.measures?.[key], name + ' · rejeu · ' + key).toBe(value);
+        }
+      }
+      if (name === 'fiche-produit-classique') {
+        expect.soft(checked.check?.measures?.terms).toBeUndefined();
+        expect.soft(JSON.stringify(checked.check)).not.toMatch(/Câble|\b9\.90 EUR/);
+      }
+      const download = popup.waitForEvent('download');
+      await popup.getByRole('button', { name: 'Exporter la pièce', exact: true }).click();
+      const receipt = await readFile((await (await download).path())!, 'utf8');
+      await info.attach('piece-' + name, { body: receipt, contentType: 'text/plain' });
+      expect.soft(receipt).toContain('Source : ' + cleanUrl);
+      expect.soft(receipt).not.toMatch(tracking);
+      for (const value of Object.values(expected.measures)) expect.soft(receipt).toContain(value);
+      expect.soft(JSON.stringify(await extensionStorage(worker))).not.toMatch(tracking);
+    });
+  });
+}
+
+for (const [name, fixture] of Object.entries(sensitiveCases)) {
+  test('exclusion sensible · ' + name, async () => {
+    await inShop(async (context, worker, tab, shop) => {
+      await tab.goto(shop.origin + '/lecture/autorisation');
+      await enableShop(context, worker, tab);
+      await tab.goto(shop.origin + fixture.path);
+      await tab.getByRole('button', { name: 'Commander', exact: true }).click();
+      await tab.waitForTimeout(500); // Fenêtre négative : laisser finir une éventuelle écriture asynchrone.
+      expect(await storedRecords(worker)).toEqual([]);
+      const popup = await openNotebook(context, worker);
+      await expect(popup.locator('#records article')).toHaveCount(0);
+      await expect(popup.getByRole('button', { name: 'Exporter la pièce' })).toHaveCount(0);
+      expect(shop.visits.map(v => v.path)).toEqual(['/lecture/autorisation', fixture.path]);
+      expect(JSON.stringify(await extensionStorage(worker))).not.toMatch(tracking);
+    });
+  });
+}
+
+test('option recommandation · Acheter ne retient jamais le casque principal', async () => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/lecture/autorisation');
+    await enableShop(context, worker, tab);
+    await tab.goto(shop.origin + '/v/fiche-produit-classique');
+    await tab.getByRole('button', { name: 'Acheter', exact: true }).click();
+    await tab.waitForTimeout(500);
+    const records = await storedRecords(worker);
+    expect(records.length).toBeLessThanOrEqual(1);
+    // La suggestion peut être omise faute de contexte stable de rejeu.
+    // Si elle est retenue, son prix doit être celui du câble, jamais du casque.
+    if (records.length) {
+      expect(records[0].original.measures.price).toBe('9.90 EUR');
+      expect(JSON.stringify(records)).not.toMatch(/Casque Atelier|49\.90 EUR|79\.90 EUR/);
+    }
+  });
+});

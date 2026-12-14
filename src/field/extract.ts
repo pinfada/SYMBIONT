@@ -3,28 +3,44 @@ export type Measures = Partial<Record<'price'|'crossedPrice'|'timer'|'stock'|'te
 
 const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim();
 const fold = (text: string): string => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-const sensitive = /(?:^|[^a-z])(?:bank|banking|banque|bancaire|credit-agricole|creditmutuel|bnpparibas|boursorama|bourso|lcl|societegenerale|caisse-epargne|lapostebanque|laposte-banque|health|medical|sante|patient|doctolib|ameli|hopital|hospital|pharmacie|pharmacy|impots|gouv|gov|administration|admin|fiscal|assurance-maladie|account|compte|private|prive|profile|profil|login|signin|auth|oauth|connexion|password|reset-password|inbox|messagerie)(?:[^a-z]|$)/;
-const personal = /@|https?:|\b(?:client|customer|patient|beneficiaire|titulaire|adresse|address|email|telephone|tel|iban|carte bancaire)\b|\b(?:\d[ .-]?){9,}\b/i;
+import { personal, sensitive } from './url';
+export { allowedPage } from './url';
 
-/** No DOM/global browser access: also called by the service worker. */
-export function allowedPage(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash) return false;
-    let decoded = `${parsed.hostname}${parsed.pathname}`;
-    for (let i = 0; i < 2; i++) decoded = decodeURIComponent(decoded);
-    if (sensitive.test(fold(decoded)) || personal.test(decoded)) return false;
-    // Unknown query parameters can contain names, search terms or session tokens.
-    for (const [key, value] of parsed.searchParams) {
-      if (!/^(?:id|pid|sku|product|product_id|variant|lang|currency)$/i.test(key) || !/^[a-z0-9_-]{1,64}$/i.test(value)) return false;
+// A hidden login modal is common on public product pages. Only rendering evidence
+// permits this exception; aria-hidden, inert and opacity do not hide a field.
+function definitelyHidden(element: Element): boolean {
+  const live = element.isConnected && element.ownerDocument.defaultView;
+  if (live) {
+    if (['hidden', 'collapse'].includes(live.getComputedStyle(element).visibility)) return true;
+    for (let current: Element | null = element; current; current = current.parentElement) {
+      if (live.getComputedStyle(current).display === 'none') return true;
     }
-    return true;
-  } catch { return false; }
+    return false;
+  }
+  let visibility = '';
+  for (let current: Element | null = element; current; current = current.parentElement) {
+    const style = (current as HTMLElement).style;
+    if (current.hasAttribute('hidden') || style?.display === 'none' || current.matches('dialog:not([open])')) return true;
+    if (!visibility && style?.visibility) visibility = style.visibility;
+  }
+  return ['hidden', 'collapse'].includes(visibility);
 }
 
+const fields = 'input,textarea,select,option,[contenteditable]:not([contenteditable="false"])';
+function headingText(element: Element): string {
+  if (element.closest(fields)) return '';
+  return Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? headingText(node as Element) : '').join(' ');
+}
 export function isSensitiveDocument(root: ParentNode): boolean {
-  if (root.querySelector('input[type="password" i], [autocomplete^="cc-" i], [autocomplete="current-password" i], [autocomplete="new-password" i], [itemtype*="Medical"], [itemtype*="Patient"], [itemtype*="BankOrCreditUnion"]')) return true;
-  return Array.from(root.querySelectorAll('title,h1,h2,[role="heading"]')).some(element => sensitive.test(fold(element.textContent || '')));
+  if (root.querySelector('[autocomplete^="cc-" i], [itemtype*="Medical"], [itemtype*="Patient"], [itemtype*="BankOrCreditUnion"]')) return true;
+  const passwords = root.querySelectorAll('input[type="password" i], [autocomplete="current-password" i], [autocomplete="new-password" i]');
+  if (Array.from(passwords).some(element => !definitelyHidden(element))) return true;
+  return Array.from(root.querySelectorAll('title,h1,h2,[role="heading"]')).some(element => {
+    const label = fold(headingText(element));
+    if (!sensitive.test(label)) return false;
+    const withoutLogin = label.replace(/\b(?:login|signin|auth|oauth|connexion|password|reset-password)\b/g, '');
+    return sensitive.test(withoutLogin) || element.matches('title') || !definitelyHidden(element);
+  });
 }
 
 const excluded = 'input,textarea,select,option,script,style,noscript,template,svg,iframe,[contenteditable]:not([contenteditable="false"]),[hidden],[aria-hidden="true"]';
@@ -46,11 +62,21 @@ function textOf(element: Element): string {
   return normalize(Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? textOf(node as Element) : '').join(' '));
 }
 
-/** Deliberately narrow lexicon; generic 'validate' is not a purchase. */
+/** These labels identify an offer at an action, never evidence of a purchase. */
+function commitmentLabel(text: string): boolean {
+  const label = fold(normalize(text)).replace(/[’']/g, "'");
+  if (label.length > 160) return false;
+  const action = /^(?:(?:payer|commander|acheter|reserver)(?: maintenant| la commande| ma commande| mon panier)?|s'abonner|ajouter au panier|passer (?:la|ma) commande|valider et payer|proceder au paiement|valider (?:la|ma) commande|confirmer (?:la|ma) reservation|buy(?: now)?|pay(?: now)?|place order|book(?: now)?|subscribe)/.exec(label);
+  if (!action) return false;
+  const suffix = label.slice(action[0].length).trim().replace(/^[：:]\s*/, '').replace(/[.!]$/, '').trim();
+  return !suffix || readMoney(suffix).length === 1;
+}
+
 export function isCommitmentControl(element: Element): boolean {
-  if (!element.matches('button,a[href],[role="button"]') || ignored(element) || element.matches(':disabled,[aria-disabled="true"]')) return false;
-  const label = fold(textOf(element)).replace(/[’']/g, "'");
-  return /^(?:(?:payer|commander|acheter|reserver)(?: maintenant| la commande| ma commande| mon panier)?|s'abonner|valider (?:la|ma) commande|confirmer (?:la|ma) reservation|buy(?: now)?|pay(?: now)?|place order|book(?: now)?|subscribe)(?:\s*[:–-]?\s*\d[\d .,]*\s*(?:€|eur|usd|gbp))?[.!]?$/i.test(label);
+  if (!element.matches('button,a[href],[role="button"]') || element.matches(':disabled,[aria-disabled="true"]')) return false;
+  // Most links are navigation: reject their labels before any computed style.
+  if (!commitmentLabel(headingText(element))) return false;
+  return !ignored(element) && commitmentLabel(textOf(element));
 }
 
 const currencies: Record<string, string> = { '€': 'EUR', '$': 'USD', '£': 'GBP', EUR: 'EUR', USD: 'USD', GBP: 'GBP', CHF: 'CHF', CAD: 'CAD', AUD: 'AUD', JPY: 'JPY' };
@@ -65,7 +91,10 @@ function money(amount: unknown, currency: unknown): string | undefined {
   return `${Number(whole)}${fraction && Number(fraction) ? '.' + fraction.padEnd(2, '0') : ''} ${code}`;
 }
 function readMoney(text: string): string[] {
-  return Array.from(text.matchAll(new RegExp(moneyPattern, 'gi'))).map(match => money(match[1], match[2])).filter((value): value is string => !!value);
+  // Match the whole amount: never salvage a suffix from malformed/negative values.
+  const match = new RegExp(`^${moneyPattern}$`, 'i').exec(normalize(text));
+  const value = match && money(match[1], match[2]);
+  return value ? [value] : [];
 }
 function unique(values: string[]): string | undefined {
   const distinct = [...new Set(values)];
@@ -83,6 +112,10 @@ function availability(value: unknown): string | undefined {
 
 type JsonObject = Record<string, unknown>;
 function structured(root: ParentNode): { measures: Measures; ambiguous: boolean } {
+  const elements = (selector: string): Element[] => [
+    ...('matches' in root && (root as Element).matches(selector) ? [root as Element] : []),
+    ...Array.from(root.querySelectorAll(selector)),
+  ];
   const products: JsonObject[] = [], offers: JsonObject[] = [];
   let visited = 0, overflow = false;
   const visit = (value: unknown, depth = 0): void => {
@@ -98,12 +131,13 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
   const scripts = Array.from(root.querySelectorAll('script[type="application/ld+json"]'));
   if (scripts.length > 16) return { measures: {}, ambiguous: true };
   for (const script of scripts) {
+    if (script.closest(fields)) continue;
     const raw = script.textContent || '';
     if (raw.length > 200000) return { measures: {}, ambiguous: true };
     try { visit(JSON.parse(raw)); } catch { /* Invalid metadata is not evidence. */ }
   }
-  const microProducts = Array.from(root.querySelectorAll('[itemscope][itemtype~="https://schema.org/Product"], [itemscope][itemtype~="http://schema.org/Product"]'));
-  const microOffers = Array.from(root.querySelectorAll('[itemscope][itemtype~="https://schema.org/Offer"], [itemscope][itemtype~="http://schema.org/Offer"]'));
+  const microProducts = elements('[itemscope][itemtype~="https://schema.org/Product"], [itemscope][itemtype~="http://schema.org/Product"]');
+  const microOffers = elements('[itemscope][itemtype~="https://schema.org/Offer"], [itemscope][itemtype~="http://schema.org/Offer"]');
   if (overflow || products.length > 1 || offers.length > 1 || microProducts.length > 1 || microOffers.length > 1) return { measures: {}, ambiguous: true };
   const measures: Measures = {};
   const offer = offers[0];
@@ -148,31 +182,38 @@ function context(button: Element): Element | null {
   return parent && !parent.matches('body,html') ? parent : null;
 }
 
-export function extractMeasures(root: ParentNode): Measures {
+/** A chosen control scopes capture. Without one, ambiguous replay stays unknown. */
+export function extractMeasures(root: ParentNode, selectedControl?: Element): Measures {
   if (isSensitiveDocument(root)) return {};
-  const metadata = structured(root);
-  if (metadata.ambiguous) return {};
   const controls = Array.from(root.querySelectorAll('button,a[href],[role="button"]')).filter(isCommitmentControl);
-  const contexts = [...new Set(controls.map(context).filter((value): value is Element => !!value))];
-  // The shared capture/recheck contract has no product selector: never guess across cards.
-  if (contexts.length > 1) return {};
+  if (selectedControl && !controls.includes(selectedControl)) return {};
+  const controlContexts = new Map(controls.map(control => [control, context(control)]));
+  const contexts = [...new Set(Array.from(controlContexts.values()).filter((value): value is Element => !!value))];
+  if (!selectedControl && contexts.length > 1) return {};
+  const scope = selectedControl ? controlContexts.get(selectedControl) : contexts[0];
+  if (selectedControl && !scope) return {};
+  // Global metadata has no demonstrated relationship to a selected control.
+  const metadata = structured(selectedControl ? scope! : root);
+  if (scope && Array.from(controlContexts.values()).filter(value => value === scope).length > 1) return {};
   const result = { ...metadata.measures };
-  const scope = contexts[0];
-  if (!scope) return result;
-  const prices: string[] = [], crossed: string[] = [], timers: string[] = [], stocks: string[] = [], terms: string[] = [], fees: string[] = [];
+  if (!scope) return metadata.ambiguous ? {} : result;
+  const otherContexts = contexts.filter(candidate => candidate !== scope && scope.contains(candidate));
+  const prices: string[] = [], totals: string[] = [], crossed: string[] = [], timers: string[] = [], stocks: string[] = [], terms: string[] = [], fees: string[] = [];
+  let hasTotal = false, invalidPrice = false;
   const lines: string[] = [];
   const walk = (element: Element): void => {
-    if (ignored(element) || element.matches('button,a,[role="button"]')) return;
+    if (ignored(element) || element.matches('button,a,[role="button"],aside') || otherContexts.includes(element)) return;
     if (element.matches('del,s')) { crossed.push(...readMoney(textOf(element))); return; }
-    // Keep block boundaries; never retain an entire page or arbitrary prose.
+    // Table rows preserve the relationship between label and amount.
+    if (element.matches('tr')) { lines.push(textOf(element)); return; }
     let line = '';
     const flush = (): void => { if (line.trim()) lines.push(normalize(line)); line = ''; };
     for (const node of Array.from(element.childNodes)) {
       if (node.nodeType === 3) line += node.textContent || '';
       else if (node.nodeType === 1) {
         const child = node as Element;
-        if (child.matches('div,p,section,article,form,li,ul,ol,dl,dt,dd,br,del,s')) { flush(); walk(child); }
-        else line += ' ' + textOf(child);
+        if (child.matches('div,p,section,article,form,li,ul,ol,dl,dt,dd,table,thead,tbody,tfoot,tr,br,del,s,aside')) { flush(); walk(child); }
+        else if (!child.matches('button,a,[role="button"]')) line += ' ' + textOf(child);
       }
     }
     flush();
@@ -185,18 +226,36 @@ export function extractMeasures(root: ParentNode): Measures {
     const stock = /\b(?:plus que|il reste|seulement)\s+\d{1,5}\s+(?:articles?|produits?|pieces?|pièces?|places?|chambres?)(?:\s+(?:en stock|disponibles?))?\b/i.exec(line);
     if (stock) stocks.push(stock[0]);
     else if (/^(?:en stock|rupture de stock|indisponible|out of stock|in stock)$/i.test(line)) stocks.push(line);
-    // Full-line matching prevents dropping a negation or customer-specific suffix.
-    if (/^(?:annulation|cancellation)\s+(?:gratuite|payante|sans frais|non remboursable|impossible|free|non-refundable)(?:\s+(?:sous|jusqu['’]à|avant|within)\s+\d{1,3}\s+(?:jours?|heures?|days?|hours?))?[.!]?$/i.test(line)) terms.push(line);
-    const fee = new RegExp(`^(frais(?: de (?:livraison|service|dossier|reservation|réservation))?|shipping|delivery fee)\\s*:?\\s*${moneyPattern}[.!]?$`, 'i').exec(line);
+    // Full-line matching preserves negations and excludes personal exceptions.
+    if (/^(?:(?:annulation|cancellation)\s+(?:gratuite|payante|sans frais|non remboursable|impossible|free|non-refundable)(?:\s+(?:sous|jusqu['’]à|avant|within)\s+\d{1,3}\s+(?:jours?|heures?|days?|hours?))?|retours?\s+(?:gratuits?|payants?|sans frais|impossibles?)(?:\s+(?:sous|pendant|dans les)\s+\d{1,3}\s+jours?)?)[.!]?$/i.test(line)) terms.push(line);
+    if (/^total\b|^montant (?:total|[àa] payer)\b/i.test(line)) {
+      hasTotal = true;
+      const total = line.replace(/^(?:total(?: TTC| [àa] payer| de (?:la|ma) commande)?|montant (?:total|[àa] payer))\s*:?\s*/i, '');
+      totals.push(...readMoney(total));
+      // An unreadable total poisons the total set instead of selecting another.
+      if (!readMoney(total).length) totals.push('');
+      continue;
+    }
+    const fee = new RegExp(`^(frais(?: de (?:livraison|service|dossier|reservation|réservation|retour))?|livraison|shipping|delivery fee)\\s*:?\\s*${moneyPattern}[.!]?$`, 'i').exec(line);
     if (fee) fees.push(`${fee[1]} : ${money(fee[2], fee[3])}`);
     else if (/^(?:sans frais|livraison gratuite|free shipping|aucun frais)[.!]?$/i.test(line)) fees.push(line);
-    else if (!timer && !stock && !/^annulation|^cancellation/i.test(line)) prices.push(...readMoney(line));
+    else if (!timer && !stock && !/^(?:annulation|cancellation|retour|frais|livraison|shipping|delivery|sous-total)\b/i.test(line)) {
+      const priceText = line.replace(/^prix(?: TTC| de vente)?\s*:?\s*/i, '').replace(/^[^—–]+ [—–] /, '');
+      const amounts = readMoney(priceText);
+      if (/^prix\b/i.test(line) && !amounts.length) invalidPrice = true;
+      prices.push(...amounts);
+    }
   }
+  // Cart totals describe the basket, never one Product's name or stock metadata.
+  if (hasTotal) {
+    for (const key of Object.keys(result)) delete result[key as keyof Measures];
+    crossed.length = 0; stocks.length = 0;
+  } else if (metadata.ambiguous || invalidPrice || new Set(prices).size > 1) return {};
   for (const [key, values] of Object.entries({ crossedPrice: crossed, timer: timers, stock: stocks, terms, fees })) {
     const value = unique(values);
     if (value) result[key as keyof Measures] = value;
   }
-  const price = unique(prices);
+  const price = unique(hasTotal ? totals : prices);
   if (price && result.price && price !== result.price) return {};
   if (price && !result.price) result.price = price;
   return result;

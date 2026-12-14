@@ -2,14 +2,16 @@
 
 describe('consented field content entry', () => {
   let click: EventListener | undefined;
+  let submit: EventListener | undefined;
   beforeEach(() => {
     jest.resetModules();
     delete (globalThis as Record<string, unknown>).__symbiontParoleTenueInstalled;
     document.body.innerHTML = '<main><section><p>49 €</p><button><span>Commander</span></button></section></main>';
     (chrome as any).extension = { inIncognitoContext: false };
-    click = undefined;
+    click = undefined; submit = undefined;
     jest.spyOn(document, 'addEventListener').mockImplementation((type, listener) => {
       if (type === 'click') click = listener as EventListener;
+      if (type === 'submit') submit = listener as EventListener;
     });
   });
   const fire = (trusted = true) => click?.({ target: document.querySelector('span'), isTrusted: trusted, button: 0 } as unknown as Event);
@@ -17,6 +19,35 @@ describe('consented field content entry', () => {
     require('./content');
     fire();
     expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'PT_CAPTURE', measures: { price: '49 EUR' } }, expect.any(Function));
+  });
+  test('captures the chosen recommendation without global product metadata', () => {
+    document.body.innerHTML += '<article><p>9 €</p><button id="suggestion">Acheter</button></article>';
+    require('./content');
+    click?.({ target: document.querySelector('#suggestion'), isTrusted: true, button: 0 } as unknown as Event);
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'PT_CAPTURE', measures: { price: '9 EUR' } }, expect.any(Function));
+  });
+  test('captures a trusted submitter, without reading any field data', () => {
+    document.body.innerHTML = '<section><p>49 €</p><form><input><textarea></textarea><button>Valider et payer</button></form></section>';
+    for (const field of document.querySelectorAll('input,textarea')) {
+      Object.defineProperty(field, 'value', { get: () => { throw new Error('Field read'); } });
+      Object.defineProperty(field, 'textContent', { get: () => { throw new Error('Field text read'); } });
+    }
+    require('./content');
+    submit?.({ target: document.querySelector('form'), submitter: document.querySelector('button'), isTrusted: true } as unknown as Event);
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'PT_CAPTURE', measures: { price: '49 EUR' } }, expect.any(Function));
+  });
+  test('does not duplicate the submit following a captured click', () => {
+    document.body.innerHTML = '<section><p>49 €</p><form><button><span>Commander</span></button></form></section>';
+    require('./content'); fire();
+    submit?.({ target: document.querySelector('form'), submitter: document.querySelector('button'), isTrusted: true } as unknown as Event);
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledTimes(1);
+  });
+  test('ignores synthetic submits and submits without an identified commitment control', () => {
+    document.body.innerHTML = '<form><p>49 €</p><button>Commander</button></form>';
+    require('./content');
+    submit?.({ target: document.querySelector('form'), submitter: document.querySelector('button'), isTrusted: false } as unknown as Event);
+    submit?.({ target: document.querySelector('form'), submitter: null, isTrusted: true } as unknown as Event);
+    expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
   });
   test('ignores synthetic clicks', () => {
     require('./content'); fire(false);

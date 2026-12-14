@@ -7,3 +7,13 @@ test('strip only recognized tracking parameters; preserve the product and varian
   expect(captureUrl('https://doctolib.fr/p?utm_source=x')).toBeUndefined();
   expect(captureUrl('https://shop.example/p?id=42#access_token=secret')).toBeUndefined();
 });
+
+test('distinguish French descriptive slugs from dedicated sign-in routes', () => {
+  for (const path of ['v/connexion-masquee', 'produit/connexion-sans-fil']) {
+    expect(captureUrl('https://shop.example/' + path)).toBe('https://shop.example/' + path);
+  }
+  for (const path of ['connexion', 'fr/connexion.php', 'espace-connexion', 'connexion-client', 'connexion-securisee', 'connexion/secret']) {
+    expect(captureUrl('https://shop.example/' + path)).toBeUndefined();
+  }
+  expect(captureUrl('https://connexion.shop.example/produits')).toBeUndefined();
+});

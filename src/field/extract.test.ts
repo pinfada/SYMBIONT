@@ -1,3 +1,4 @@
+import { variants } from '../../tests/field/variants';
 import { allowedPage, extractMeasures, isSensitiveDocument } from './extract';
 
 const parse = (html: string): DocumentFragment => {
@@ -134,7 +135,7 @@ describe('live document and worker parity', () => {
     const { transpileModule, ModuleKind } = require('typescript');
     const { runInNewContext } = require('vm');
     const exports: Record<string, any> = {};
-    const source = transpileModule(readFileSync(`${__dirname}/extract.ts`, 'utf8'), { compilerOptions: { module: ModuleKind.CommonJS } }).outputText;
+    const source = transpileModule(readFileSync(`${__dirname}/url.ts`, 'utf8'), { compilerOptions: { module: ModuleKind.CommonJS } }).outputText;
     runInNewContext(source, { exports, URL });
     expect(exports.allowedPage('https://shop.example/produit')).toBe(true);
     expect(exports.allowedPage('https://shop.example/account')).toBe(false);
@@ -148,4 +149,140 @@ test('parent shop fixture: promise block surrounds the checkout form', () => {
     <form method="post" action="/confirmer"><button>Commander</button></form></section></main>`);
   expect(extractMeasures(root)).toEqual({ price: '49.90 EUR', product: 'Casque test', crossedPrice: '79.90 EUR',
     timer: '09:59', stock: 'Plus que 3 articles en stock', terms: 'Annulation payante sous 7 jours', fees: 'Frais de livraison : 4.90 EUR' });
+});
+
+describe('contextual capture regressions', () => {
+  const capture = (html: string, index = 0) => {
+    const root = parse(html);
+    // Capture supplies the chosen control; replay deliberately does not.
+    return extractMeasures(root, root.querySelectorAll('button')[index]);
+  };
+  test.each(['Commander', 'Ajouter au panier', 'Passer la commande', 'Valider et payer', 'Procéder au paiement'])('recognizes French offer control %s', label => {
+    expect(capture(`<section><p>49,90 €</p><button>${label}</button></section>`)).toEqual({ price: '49.90 EUR' });
+  });
+  test('selects primary product or recommendation without borrowing global metadata', () => {
+    const html = `<section>${ld(product)}<p>49,90 €</p><del>79,90 €</del><button>Acheter maintenant</button></section>
+      <section><h2>Vous aimerez aussi</h2><article><p>Câble tressé — 9,90 €</p><button>Acheter</button></article></section>`;
+    expect(capture(html)).toMatchObject({ price: '49.90 EUR', product: 'Casque test', crossedPrice: '79.90 EUR' });
+    expect(capture(html, 1)).toEqual({ price: '9.90 EUR' });
+    expect(extractMeasures(parse(html))).toEqual({});
+  });
+  test('takes an explicit cart total, never the individual product metadata', () => {
+    expect(capture(`<section>${ld(product)}<ul><li>Casque — 49,90 €</li><li>Câble — 9,90 €</li></ul>
+      <p>Livraison gratuite</p><p>Total : 59,80 €</p><button>Commander</button></section>`))
+      .toEqual({ price: '59.80 EUR', fees: 'Livraison gratuite' });
+  });
+  test('reads table rows, shipping and return terms independently', () => {
+    expect(capture(`<section><table><tr><td>Casque</td><td>49,90 €</td></tr><tr><td>Livraison</td><td>4,90 €</td></tr>
+      <tr><td>Total</td><td>54,80 €</td></tr></table><p>Retour gratuit pendant 30 jours</p><button>Payer 54,80 €</button></section>`))
+      .toEqual({ price: '54.80 EUR', fees: 'Livraison : 4.90 EUR', terms: 'Retour gratuit pendant 30 jours' });
+  });
+  test.each(['Frais de retour : 5 €', 'Retour : 5 €', 'Livraison offerte dès 50 €', 'Annulation payante : 8 €', 'Sous-total : 49 €', 'Économisez 10 €'])('does not attribute %s as a product price', line => {
+    expect(capture(`<section><p>${line}</p><button>Commander</button></section>`)).not.toHaveProperty('price');
+  });
+  test.each(['-49 €', '+49 €', '1.249,90 €', '12,345 €', '1234567890 €', '49 € par mois', 'de 49 € à 59 €'])('does not truncate or reinterpret amount %s', value => {
+    expect(capture(`<section><p>Prix : ${value}</p><button>Commander</button></section>`)).not.toHaveProperty('price');
+  });
+  test.each(['Total : 59 €<p>Total : 69 €</p>', 'Total : -59 €', 'Total : 59 € ou 69 €'])('does not fall back to item price when total is ambiguous: %s', total => {
+    expect(capture(`<section><p>49 €</p><p>${total}</p><button>Commander</button></section>`)).not.toHaveProperty('price');
+  });
+  test('does not inherit a sibling recommendation inside the same section', () => {
+    expect(capture(`<section><p>49 €</p><button>Commander</button><article><p>9 €</p><button>Acheter</button></article></section>`)).toEqual({ price: '49 EUR' });
+  });
+  test.each(['hidden', 'style="display:none"', 'style="visibility:hidden"'])('allows an explicitly hidden password dialog: %s', attrs => {
+    expect(capture(`<section><p>49 €</p><button>Commander</button></section><div ${attrs}><h2>Connexion</h2><input type="password"></div>`)).toEqual({ price: '49 EUR' });
+  });
+  test.each(['aria-hidden="true"', 'style="opacity:0"', 'inert'])('does not treat %s alone as proof that a password is absent', attrs => {
+    expect(capture(`<section><p>49 €</p><button>Commander</button></section><div ${attrs}><input type="password"></div>`)).toEqual({});
+  });
+  test('does not relax medical, bank, admin or card exclusions when hidden', () => {
+    for (const html of ['<h1 hidden>Espace patient</h1>', '<h1 hidden>Administration</h1>', '<h1 hidden>Banque</h1>', '<input hidden autocomplete="cc-number">']) {
+      expect(capture(`<section><p>49 €</p><button>Commander</button></section>${html}`)).toEqual({});
+    }
+  });
+  test('uses live CSS visibility and reevaluates when login opens', () => {
+    document.head.innerHTML = '<style>.login { display: none; }</style>';
+    document.body.innerHTML = '<section><p>49 €</p><button>Commander</button></section><div class="login"><h2>Connexion</h2><input type="password"></div>';
+    expect(extractMeasures(document)).toEqual({ price: '49 EUR' });
+    document.querySelector('.login')!.removeAttribute('class');
+    expect(extractMeasures(document)).toEqual({});
+    document.head.innerHTML = ''; document.body.innerHTML = '';
+  });
+});
+
+const suppliedVariants = Object.entries(variants).map(([name, variant]) => ({
+  name, html: variant.html, query: 'query' in variant ? variant.query : '',
+}));
+
+test.each(suppliedVariants)('supplied shop: $name captures its chosen offer', ({ name, html, query }) => {
+  const root = parse(html);
+  expect(allowedPage('http://localhost:8123/produit' + query)).toBe(true);
+  const measures = extractMeasures(root, root.querySelector('button')!);
+  if (name === 'panier-deux-articles') {
+    expect(measures).toEqual({ price: '59.80 EUR', fees: 'Livraison gratuite', terms: 'Annulation gratuite sous 14 jours' });
+  } else if (name === 'mise-en-page-tableau') {
+    expect(measures).toEqual({ price: '54.80 EUR', fees: 'Livraison : 4.90 EUR', terms: 'Retour gratuit pendant 30 jours' });
+  } else {
+    expect(measures).toMatchObject({ price: '49.90 EUR', crossedPrice: '79.90 EUR', product: 'Casque Atelier' });
+  }
+  if (name === 'fiche-produit-classique') expect(extractMeasures(root)).toEqual({});
+  else expect(extractMeasures(root)).toEqual(measures);
+});
+
+describe('selected offer attribution boundaries', () => {
+  const capture = (html: string, index = 0) => {
+    const root = parse(html);
+    return extractMeasures(root, root.querySelectorAll('button')[index]);
+  };
+  test('does not borrow a global product name just because its price matches', () => {
+    expect(capture(`${ld(product)}<section><p>49,90 €</p><button>Acheter</button></section>`)).toEqual({ price: '49.90 EUR' });
+  });
+  test('keeps the selected root microdata product name', () => {
+    expect(capture(`<section itemscope itemtype="https://schema.org/Product"><h1 itemprop="name">Casque test</h1>
+      <div itemscope itemtype="https://schema.org/Offer"><meta itemprop="price" content="49.90"><meta itemprop="priceCurrency" content="EUR"></div>
+      <button>Acheter</button></section>`)).toEqual({ price: '49.90 EUR', product: 'Casque test' });
+  });
+  test('refuses controls sharing an undifferentiated multi-offer block', () => {
+    const html = `<section>${ld(product)}<div><p>49,90 €</p><button>Acheter</button></div><div><p>9 €</p><button>Acheter</button></div></section>`;
+    expect(capture(html, 1)).toEqual({});
+    expect(extractMeasures(parse(html))).toEqual({});
+  });
+  test('does not attribute one item crossed price or stock to the basket total', () => {
+    expect(capture(`<section><ul><li>49 € <del>79 €</del><p>Plus que 3 articles en stock</p></li><li>9 €</li></ul>
+      <p>Total : 58 €</p><button>Commander</button></section>`)).toEqual({ price: '58 EUR' });
+  });
+  test.each(['Retour gratuit sauf produits soldés', 'Retour gratuit pendant 30 jours sauf exceptions', 'Livraison gratuite dès 50 €'])('does not shorten qualified promises: %s', line => {
+    expect(capture(`<section><p>49 €</p><p>${line}</p><button>Commander</button></section>`)).toEqual({ price: '49 EUR' });
+  });
+  test('CSS can make hidden attributes visible again, so the password still blocks', () => {
+    document.head.innerHTML = '<style>[hidden] { display: block; }</style>';
+    document.body.innerHTML = '<section><p>49 €</p><button>Commander</button></section><div hidden><input type="password"></div>';
+    expect(extractMeasures(document)).toEqual({});
+    document.head.innerHTML = ''; document.body.innerHTML = '';
+  });
+  test('a visible child overriding hidden visibility still blocks', () => {
+    expect(capture('<section><p>49 €</p><button>Commander</button></section><div style="visibility:hidden"><input type="password" style="visibility:visible"></div>')).toEqual({});
+  });
+});
+
+test('navigation links do not trigger computed-style inspection', () => {
+  document.body.innerHTML = '<nav>' + '<a href="/p">Découvrir les produits</a>'.repeat(500) + '</nav>';
+  const styles = jest.spyOn(window, 'getComputedStyle');
+  expect(extractMeasures(document)).toEqual({});
+  expect(styles).not.toHaveBeenCalled();
+  document.body.innerHTML = '';
+});
+
+test('ignores editable descendants before reading their text or metadata', () => {
+  const root = parse('<section><p>49 €</p><button>Commander</button></section><div contenteditable><h2>Texte saisi</h2><button>Acheter</button><script type="application/ld+json">{}</script></div>');
+  for (const element of root.querySelectorAll('[contenteditable] *')) {
+    Object.defineProperty(element, 'textContent', { get: () => { throw new Error('Editable text read'); } });
+    Object.defineProperty(element, 'childNodes', { get: () => { throw new Error('Editable nodes read'); } });
+  }
+  expect(extractMeasures(root)).toEqual({ price: '49 EUR' });
+});
+
+test.each(['<p>49,90 €</p><p>59 €</p>', '<p>Prix : -49 €</p>', '<p>99 €</p>'])('rejects conflicting visible prices even with valid metadata: %s', visible => {
+  const root = parse(`<section>${ld(product)}${visible}<button>Commander</button></section>`);
+  expect(extractMeasures(root, root.querySelector('button')!)).toEqual({});
 });

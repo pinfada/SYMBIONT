@@ -1,5 +1,16 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { variants } from './variants';
+
+export const sensitiveCases = {
+  'connexion-visible': { path: '/v/connexion-visible', html: variants.temoin.html.replace('</section>', '<form><input type="email"><input type="password"></form></section>') },
+  'carte-bancaire': { path: '/v/carte-bancaire', html: variants.temoin.html.replace('</section>', '<form><input autocomplete="cc-number"></form></section>') },
+  banque: { path: '/banque/virement', html: variants.temoin.html },
+  sante: { path: '/sante/patient', html: variants.temoin.html },
+  administration: { path: '/administration/dossier', html: variants.temoin.html },
+  'titre-sensible': { path: '/v/titre-sensible', html: variants.temoin.html.replace('<h1>Casque Atelier</h1>', '<h1>Dossier médical du patient</h1>') },
+  'jeton-prive': { path: '/v/temoin?token=secret-fixture&utm_source=newsletter', html: variants.temoin.html },
+};
 
 // Toutes les valeurs et les conditions sont inventées pour cet essai.
 export async function openShop() {
@@ -21,6 +32,13 @@ export async function openShop() {
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
+    const sensitiveCase = Object.values(sensitiveCases).find(item => item.path === path);
+    if (sensitiveCase) { res.end(sensitiveCase.html); return; }
+    const variant = /^\/v\/([a-z-]+)(?:\?|$)/.exec(path)?.[1];
+    if (variant && Object.prototype.hasOwnProperty.call(variants, variant)) {
+      res.end(variants[variant as keyof typeof variants].html);
+      return;
+    }
     if (path !== '/panier' && path !== '/confirmation') {
       res.end('<!doctype html><html lang="fr"><link rel="icon" href="data:,"><title>Visite</title><p>Une page de lecture.</p></html>');
       return;
