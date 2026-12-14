@@ -17,6 +17,38 @@ const { performance } = require('node:perf_hooks');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
+function stopMerchant(message) {
+  const error = new Error(message);
+  error.stopMerchant = true;
+  return error;
+}
+function replayUrlFor(sourceUrl, visitedUrl, recordUrl) {
+  let source, visited, record;
+  try { source = new URL(sourceUrl); visited = new URL(visitedUrl); record = new URL(recordUrl); }
+  catch { throw stopMerchant('URL de rejeu invalide : aucun clic.'); }
+  if (record.origin !== source.origin || visited.origin !== source.origin
+    || record.username || record.password || record.hash
+    || recordUrl !== visitedUrl || visitedUrl.replace(/\/$/, '') !== sourceUrl.replace(/\/$/, ''))
+    throw stopMerchant('URL du relevé non attestée par la fiche visitée : aucun clic de rejeu.');
+  return recordUrl; // Keep exact bytes; never normalize the URL sent by the worker.
+}
+function assertIsolated(gate, isolation) {
+  if (!isolation || gate.audit.errors?.length || gate.audit.pending.size || gate.audit.allowed.length !== isolation.allowedBeforeClick)
+    throw stopMerchant('Invariant réseau violé après isolation : arrêt de la boutique sans passe de secours.');
+}
+function mayRunStatic(active) {
+  return !active.stopMerchant && !active.initialRefusal && active.httpStatus === 200 && !!active.responseSha256;
+}
+
+function safeCanonicalRedirect(source, from, to, status) {
+  return [301, 308].includes(status) && from === source && to !== source
+    && new URL(to).origin === new URL(source).origin
+    && to.replace(/\/$/, '') === source.replace(/\/$/, '');
+}
+function currentCopySource(source, active, jsDir) {
+  return { ...source, url: active.finalUrl, copyDir: jsDir, sourceResponseSha256: active.responseSha256 };
+}
+
 function networkDecision(state, request) {
   if (state.phase !== 'loading' || request.method !== 'GET') return false;
   if (state.javascript && request.type !== 'document') return !/[?&](?:add-to-cart|action)=(?:\d+|add|checkout)|\/(?:checkout|commande|order|cart\/add)(?:[/?]|$)/i.test(request.url);
@@ -45,8 +77,8 @@ async function prepareProfile(profile) {
   }));
 }
 async function installGate(context, source, copyDir, archiveDir, javascript = false) {
-  const state = { phase: 'loading', source, documentUsed: false, javascript, copy: !!copyDir };
-  const audit = { allowed: [], blocked: [], webSockets: 0, pending: new Set() };
+  const state = { phase: 'loading', source, documentUsed: false, javascript, copy: !!copyDir, replayUrl: null, canonicalTarget: null, canonicalRouted: false };
+  const audit = { allowed: [], blocked: [], webSockets: 0, redirects: [], errors: [], pending: new Set() };
   const assetTasks = [];
   const assets = [];
   if (archiveDir) {
@@ -74,6 +106,27 @@ async function installGate(context, source, copyDir, archiveDir, javascript = fa
   for (const page of context.pages()) {
     const session = await context.newCDPSession(page);
     await session.send('Emulation.setScriptExecutionDisabled', { value: !javascript });
+    // Playwright automatically follows redirects without invoking route again.
+    // Inspect the document response before Chromium can follow its Location.
+    session.on('Fetch.requestPaused', async event => {
+      try {
+        const status = event.responseStatusCode;
+        let blocked = false;
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          const location = event.responseHeaders?.find(h => h.name.toLowerCase() === 'location')?.value;
+          const to = location ? new URL(location, event.request.url).href : null;
+          const allowed = state.phase === 'loading' && !state.canonicalTarget && to
+            && safeCanonicalRedirect(source, event.request.url, to, status);
+          audit.redirects.push({ from: event.request.url, to, status, allowed: !!allowed });
+          if (allowed) state.canonicalTarget = to;
+          else { blocked = true; audit.errors.push('Redirection non canonique arrêtée avant suivi.'); }
+        }
+        await session.send(blocked ? 'Fetch.failRequest' : 'Fetch.continueRequest', {
+          requestId: event.requestId, ...(blocked ? { errorReason: 'BlockedByClient' } : {}),
+        });
+      } catch (error) { audit.errors.push(error.message); }
+    });
+    await session.send('Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] });
     // Keep the session attached: detaching can restore emulation defaults.
   }
   context.on('request', request => audit.pending.add(request));
@@ -86,8 +139,12 @@ async function installGate(context, source, copyDir, archiveDir, javascript = fa
     const request = route.request();
     const item = { url: request.url(), method: request.method(), type: request.resourceType(), at: new Date().toISOString() };
     if (!/^https?:/.test(item.url)) return route.continue();
-    if (state.phase === 'replay' && request.serviceWorker() && item.url === source && item.method === 'GET') return route.continue();
-    if (networkDecision(state, item)) {
+    if (state.phase === 'replay' && request.serviceWorker() && item.url === state.replayUrl && item.method === 'GET') return route.continue();
+    const canonicalRedirect = state.phase === 'loading' && !state.canonicalRouted
+      && item.type === 'document' && item.method === 'GET' && item.url === state.canonicalTarget
+      && request.redirectedFrom()?.url() === source;
+    if (canonicalRedirect) state.canonicalRouted = true;
+    if (canonicalRedirect || networkDecision(state, item)) {
       if (item.type === 'document') state.documentUsed = true;
       if (copyDir) {
         const resource = item.type === 'document' ? { file: 'received.html', type: 'text/html; charset=utf-8' } : resources[item.url];
@@ -106,7 +163,11 @@ async function installGate(context, source, copyDir, archiveDir, javascript = fa
   });
   return {
     audit,
-    async onlineForWorker() { state.phase = 'replay'; await context.setOffline(false); },
+    async onlineForWorker(recordUrl) {
+      if (state.phase !== 'closed' || state.replayUrl) throw stopMerchant('Ouverture réseau de rejeu déjà utilisée ou non isolée.');
+      if (new URL(recordUrl).origin !== new URL(source).origin) throw stopMerchant('Origine de rejeu différente.');
+      state.replayUrl = recordUrl; state.phase = 'replay'; await context.setOffline(false);
+    },
     async saveResources() {
       await Promise.all(assetTasks);
       if (archiveDir) {
@@ -127,19 +188,19 @@ async function installGate(context, source, copyDir, archiveDir, javascript = fa
       } finally { await session.detach(); }
       const until = Date.now() + 5000;
       while (audit.pending.size && Date.now() < until) await pause(100);
-      if (audit.pending.size) throw Error('Isolation non démontrée : requête en cours. Aucun clic.');
+      if (audit.pending.size) throw stopMerchant('Isolation non démontrée : requête en cours. Aucun clic.');
       return { offlineAt: new Date().toISOString(), pending: 0, blockedWebSocketAttempts: audit.webSockets, allowedBeforeClick: audit.allowed.length };
     },
   };
 }
 // Attach directly to the real extension worker. This session never evaluates a
 // fetch or a capture: it gates network traffic and records independent evidence.
-async function installWorkerGate(context, worker, url) {
+async function installWorkerGate(context, worker) {
   const browser = await context.browser().newBrowserCDPSession();
   const target = (await browser.send('Target.getTargets')).targetInfos.find(t => t.type === 'service_worker' && t.url === worker.url());
   if (!target) throw Error('Cible CDP du worker absente.');
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId: target.targetId });
-  let sequence = 0, armed = false, consumed = false;
+  let sequence = 0, armed = false, consumed = false, replayUrl = null;
   const pending = new Map();
   const audit = { target: { type: target.type, url: target.url }, allowed: [], blocked: [], requests: [], extraInfo: [], responses: [], failures: [], errors: [] };
   function command(method, params = {}) {
@@ -163,7 +224,7 @@ async function installWorkerGate(context, worker, url) {
     const p = message.params;
     if (message.method === 'Fetch.requestPaused') {
       const item = { url: p.request.url, method: p.request.method, networkId: p.networkId, at: new Date().toISOString(), headers: headers(p.request.headers) };
-      const permit = armed && !consumed && item.url === url && item.method === 'GET';
+      const permit = armed && !consumed && item.url === replayUrl && item.method === 'GET';
       if (permit) { consumed = true; audit.allowed.push(item); } else audit.blocked.push(item);
       command(permit ? 'Fetch.continueRequest' : 'Fetch.failRequest', { requestId: p.requestId, ...(permit ? {} : { errorReason: 'BlockedByClient' }) }).catch(e => audit.errors.push(e.message));
     }
@@ -174,23 +235,33 @@ async function installWorkerGate(context, worker, url) {
   });
   await command('Network.enable');
   await command('Fetch.enable', { patterns: [{ urlPattern: 'http*', requestStage: 'Request' }] });
-  return { audit, arm() { if (armed || consumed) throw Error('Retry interdit.'); armed = true; } };
+  return { audit, arm(recordUrl) {
+    if (armed || consumed) throw stopMerchant('Retry interdit.');
+    replayUrl = recordUrl; audit.armedUrl = recordUrl; armed = true;
+  } };
 }
-async function replayOnce(context, notebook, gate, workerGate, record, out, checkpoint, result) {
+async function replayOnce(context, notebook, gate, workerGate, record, out, checkpoint, result, merchantPage) {
   const replay = { attempted: false, recordId: record.id, status: 'Préparation' };
   result.replay = replay;
+  if (merchantPage.isClosed() || merchantPage.url() !== result.capturePageUrl)
+    throw stopMerchant('Onglet de capture absent ou déplacé : aucun clic de rejeu.');
+  replay.exactUrl = replayUrlFor(result.source, result.capturePageUrl, record.url);
+  assertIsolated(gate, result.isolation);
+  if (workerGate.audit.allowed.length || workerGate.audit.errors.length)
+    throw stopMerchant('Incident réseau worker avant rejeu : arrêt sans passe de secours.');
   // No merchant target remains when connectivity is restored. The context gate
   // rejects every page request; CDP permits only one exact worker GET.
   for (const page of context.pages()) if (page !== notebook) await page.close();
-  if (context.pages().some(page => /^https?:/.test(page.url()))) throw Error('Onglet marchand encore ouvert.');
-  if (context.serviceWorkers().some(worker => !worker.url().startsWith('chrome-extension://'))) throw Error('Worker marchand encore présent.');
+  if (context.pages().some(page => /^https?:/.test(page.url()))) throw stopMerchant('Onglet marchand encore ouvert.');
+  if (context.serviceWorkers().some(worker => !worker.url().startsWith('chrome-extension://'))) throw stopMerchant('Worker marchand encore présent.');
   await notebook.reload();
   const button = notebook.getByRole('button', { name: 'Revérifier une fois', exact: true });
   if (await button.count() !== 1) throw Error('Revérification ambiguë : pas de clic.');
   await button.click({ trial: true });
   replay.merchantTabsClosedAt = new Date().toISOString();
-  workerGate.arm();
-  await gate.onlineForWorker();
+  assertIsolated(gate, result.isolation);
+  workerGate.arm(replay.exactUrl);
+  await gate.onlineForWorker(replay.exactUrl);
   replay.attempted = true;
   replay.clickedAt = new Date().toISOString();
   await checkpoint(); // Durable attempt marker precedes the only click.
@@ -208,12 +279,12 @@ async function replayOnce(context, notebook, gate, workerGate, record, out, chec
   await pause(500);
   replay.httpStatus = workerGate.audit.responses.find(r => r.url === record.url)?.status ?? null;
   replay.getCount = workerGate.audit.allowed.length;
-  if (checked.check.httpStatus !== undefined && checked.check.httpStatus !== replay.httpStatus) throw Error('Statut HTTP registre/CDP différent.');
+  if (checked.check.httpStatus !== undefined && checked.check.httpStatus !== replay.httpStatus) throw stopMerchant('Statut HTTP registre/CDP différent.');
   replay.headers = workerGate.audit.extraInfo.filter(e => workerGate.audit.allowed.some(a => a.networkId === e.requestId)).map(e => e.headers);
-  if (!replay.retryDisabled) throw Error('Bouton de retry encore actif.');
-  if (replay.getCount !== 1) throw Error('GET unique non démontré.');
+  if (!replay.retryDisabled) throw stopMerchant('Bouton de retry encore actif.');
+  if (replay.getCount !== 1) throw stopMerchant('GET unique non démontré.');
   if (!replay.headers.length) replay.headerEvidence = 'ExtraInfo absent ; cookies/référent non démontrés.';
-  else if (replay.headers.some(h => h.cookie || h.referer)) throw Error('Cookie ou référent observé sur le GET.');
+  else if (replay.headers.some(h => h.cookie || h.referer)) throw stopMerchant('Cookie ou référent observé sur le GET.');
   const downloadEvent = notebook.waitForEvent('download');
   await notebook.getByRole('button', { name: 'Exporter la pièce', exact: true }).click();
   await (await downloadEvent).saveAs(path.join(out, 'piece.txt'));
@@ -331,9 +402,9 @@ async function chooseCandidate(candidates, out, interactive) {
 async function runSite(source, extension, out, interactive, options = {}) {
   const { chromium } = require('playwright');
   const started = performance.now();
-  const result = { name: source.name, source: source.url, startedAt: new Date().toISOString(),
+  const result = { name: source.name, source: source.url, copyProvenance: source.copyDir ? 'Corps HTTP et ressources de la visite JS de cette campagne' : undefined, startedAt: new Date().toISOString(),
     javascript: !!options.javascript,
-    mode: options.javascript ? 'HTTPS original ; JavaScript actif et ressources ordinaires GET, tous domaines ; POST, WebSocket, service workers marchands et routes de commande bloqués ; hors ligne avant clic.' : source.copyDir ? 'Contre-épreuve locale : corps HTTP original + CSS/ressources MHTML déjà reçus, servis à URL effective réelle par interception ; navigateur hors ligne dès le départ ; aucun nouveau contact marchand ; JS marchand désactivé.' : 'Document HTTPS original ; JS marchand désactivé ; ressources passives de même origine ; réseau hors ligne avant permission/clic ; extension isolée inchangée.',
+    mode: options.javascript ? 'HTTPS original ; JavaScript actif et ressources ordinaires GET, tous domaines ; POST, WebSocket, service workers marchands et routes de commande bloqués ; hors ligne avant clic.' : source.copyDir ? 'Contre-épreuve locale : corps HTTP original + CSS/images/polices reçus pendant la visite JS de cette campagne, servis à son URL effective par interception ; navigateur hors ligne dès le départ ; aucun nouveau contact marchand ; JS marchand désactivé.' : 'Document HTTPS original ; JS marchand désactivé ; ressources passives de même origine ; réseau hors ligne avant permission/clic ; extension isolée inchangée.',
     replay: 'Non demandé : capture au clic seulement.', status: 'not-started' };
   const profile = path.join(out, 'profile');
   await prepareProfile(profile);
@@ -360,7 +431,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.browser = context.browser().version();
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 10000 });
     const page = context.pages()[0];
-    workerGate = await installWorkerGate(context, worker, source.url);
+    workerGate = await installWorkerGate(context, worker);
     gate = await installGate(context, source.url, source.copyDir, out, !!options.javascript);
     const loadStart = performance.now();
     const response = await page.goto(source.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -444,6 +515,8 @@ async function runSite(source, extension, out, interactive, options = {}) {
     await page.screenshot({ path: path.join(out, 'before-click.png'), fullPage: true });
     result.label = chosen.label;
     result.buttonHtmlSha256 = sha(await button.evaluate(e => e.outerHTML));
+    assertIsolated(gate, result.isolation);
+    result.capturePageUrl = page.url();
     result.clickedAt = new Date().toISOString();
     const clickStart = performance.now();
     if (!result.scriptActive) throw Error('Script de capture non actif : aucun clic.');
@@ -463,18 +536,23 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.ledger = await listRecords(notebook);
     result.clickToReadMs = Math.round(performance.now() - clickStart);
     result.status = result.ledger.records.length ? 'captured' : result.scriptActive ? 'clicked-no-record' : 'clicked-inactive';
-    if (gate.audit.allowed.length !== result.isolation.allowedBeforeClick) throw Error('Invariant réseau violé après isolation.');
+    assertIsolated(gate, result.isolation);
     result.missing = ['price', 'crossedPrice', 'fees', 'terms', 'stock', 'timer'].filter(k => !result.ledger.records.some(r => r.original.measures[k]));
     result.reason = result.ledger.records.length ? 'Champs absents à examiner contre le document observé ; aucune valeur complétée par le pilote.' : 'Clic effectué ; carnet vide. Cause non établie sans analyse des exclusions et du document.';
     await checkpoint();
     if (result.ledger.records.length && options.replay) {
-      result.replay = await replayOnce(context, notebook, gate, workerGate, result.ledger.records[0], out, checkpoint, result);
+      result.replay = await replayOnce(context, notebook, gate, workerGate, result.ledger.records[0], out, checkpoint, result, page);
     } else result.replay = { status: result.ledger.records.length ? 'Non demandé pour ce mode' : 'Rejeu impossible : aucune capture authentique.' };
   } catch (error) {
     result.error = error.message;
+    if (error.stopMerchant || gate?.audit.errors.length) {
+      result.stopMerchant = true;
+      result.status = 'stopped-safety';
+      if (!result.replay?.attempted) result.replay = { attempted: false, status: 'Rejeu non lancé : arrêt de sécurité de la boutique.', reason: error.message };
+    }
     if (result.status === 'not-started') result.status = 'blocked-or-unavailable';
   } finally {
-    if (gate) result.network = { allowed: gate.audit.allowed, blocked: gate.audit.blocked, webSockets: gate.audit.webSockets };
+    if (gate) result.network = { allowed: gate.audit.allowed, blocked: gate.audit.blocked, webSockets: gate.audit.webSockets, redirects: gate.audit.redirects, errors: gate.audit.errors };
     if (gate) result.css = { loaded: gate.audit.allowed.filter(r => r.type === 'stylesheet'), missing: gate.audit.blocked.filter(r => r.type === 'stylesheet') };
     if (workerGate) result.workerNetwork = workerGate.audit;
     if (!result.ledger?.records.length) result.replay = { status: 'Rejeu impossible : aucune capture authentique.' };
@@ -528,7 +606,7 @@ async function main() {
   if (manifests.length !== 1) throw Error('Un seul manifeste attendu.');
   const extension = path.dirname(path.join(extracted, manifests[0]));
   const metadata = { archive, archiveSha256, scriptSha256: sha(await fs.readFile(__filename)), sources,
-    startedAt: new Date().toISOString(), captureOnly: true, results: [] };
+    startedAt: new Date().toISOString(), captureOnly: true, copyPolicy: 'Pour les dix boutiques : document HTTP et ressources de la visite JS courante, même SHA et URL effective ; copies anciennes utilisées comme contexte uniquement.', results: [] };
   await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
   if (options['--authorize-replay-sha'] !== archiveSha256) throw Error('Signal ZIP final requis : --authorize-replay-sha doit être son SHA.');
   metadata.captureOnly = false;
@@ -544,17 +622,17 @@ async function main() {
       await fs.writeFile(path.join(out, 'report.md'), report(metadata));
     };
     await save();
-    if (!active.initialRefusal && active.httpStatus === 200 && active.responseSha256) {
+    if (mayRunStatic(active)) {
       const staticDir = path.join(dir, 'no-js'); await fs.mkdir(staticDir);
-      const staticSource = source.copyDir ? source : { ...source, copyDir: jsDir, sourceResponseSha256: active.responseSha256 };
+      const staticSource = currentCopySource(source, active, jsDir);
       const passive = await runSite(staticSource, extension, staticDir, options['--interactive'] === 'yes', { replay: !active.replay?.attempted });
       metadata.results.push(passive);
-    } else metadata.results.push({ name: source.name, source: source.url, mode: 'Sans JS', status: 'skipped', reason: 'Refus ou document initial indisponible : aucune seconde visite ni autre mode.', replay: { status: 'Rejeu impossible' } });
+    } else metadata.results.push({ name: source.name, source: source.url, mode: 'Sans JS', status: 'skipped', reason: active.stopMerchant ? 'Incident de sécurité : boutique arrêtée, aucune passe de secours.' : 'Refus ou document initial indisponible : aucune seconde visite ni autre mode.', replay: { status: 'Rejeu impossible' } });
     await save();
     console.log(JSON.stringify({ site: source.name, status: active.status, replay: active.replay?.status, error: active.error }));
     if (n + 1 < sources.length) await pause(15000);
   }
   console.log(JSON.stringify({ archiveSha256, out }));
 }
-module.exports = { networkDecision, validateSources, safeZipEntries, prepareProfile, installGate, installWorkerGate, runSite };
+module.exports = { networkDecision, validateSources, safeZipEntries, prepareProfile, installGate, installWorkerGate, runSite, replayUrlFor, assertIsolated, mayRunStatic, safeCanonicalRedirect, currentCopySource };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
