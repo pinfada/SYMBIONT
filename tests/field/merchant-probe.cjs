@@ -6,7 +6,7 @@
  * node tests/field/merchant-probe.cjs --archive /absolute/candidate.zip \
  *   --sources /tmp/sources.json --out /tmp/unique-run
  * Needs an isolated X display: DISPLAY must equal FIELD_DISPLAY.
- * No extraction imports, capture messages, storage writes or replay commands.
+ * No extraction imports, capture messages or storage writes. Replay uses only the notebook button.
  */
 'use strict';
 const fs = require('node:fs/promises');
@@ -19,12 +19,13 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function networkDecision(state, request) {
   if (state.phase !== 'loading' || request.method !== 'GET') return false;
+  if (state.javascript && request.type !== 'document') return !/[?&](?:add-to-cart|action)=(?:\d+|add|checkout)|\/(?:checkout|commande|order|cart\/add)(?:[/?]|$)/i.test(request.url);
   if (request.type === 'document') return !state.documentUsed && request.url === state.source;
   return ['image', 'stylesheet', 'font'].includes(request.type)
-    && new URL(request.url).origin === new URL(state.source).origin;
+    && (state.copy || new URL(request.url).origin === new URL(state.source).origin);
 }
 function validateSources(sources) {
-  if (!Array.isArray(sources) || sources.length < 5) throw Error('Au moins cinq boutiques distinctes requises.');
+  if (!Array.isArray(sources) || sources.length !== 10) throw Error('Dix boutiques distinctes requises.');
   const hosts = new Set();
   for (const source of sources) {
     const url = new URL(source.url);
@@ -43,8 +44,8 @@ async function prepareProfile(profile) {
     profile: { default_content_setting_values: { notifications: 2, geolocation: 2 } },
   }));
 }
-async function installGate(context, source, copyDir, archiveDir) {
-  const state = { phase: 'loading', source, documentUsed: false };
+async function installGate(context, source, copyDir, archiveDir, javascript = false) {
+  const state = { phase: 'loading', source, documentUsed: false, javascript, copy: !!copyDir };
   const audit = { allowed: [], blocked: [], webSockets: 0, pending: new Set() };
   const assetTasks = [];
   const assets = [];
@@ -72,7 +73,7 @@ async function installGate(context, source, copyDir, archiveDir) {
   // Do not disable the extension's own subsequently opened notebook page.
   for (const page of context.pages()) {
     const session = await context.newCDPSession(page);
-    await session.send('Emulation.setScriptExecutionDisabled', { value: true });
+    await session.send('Emulation.setScriptExecutionDisabled', { value: !javascript });
     // Keep the session attached: detaching can restore emulation defaults.
   }
   context.on('request', request => audit.pending.add(request));
@@ -85,6 +86,7 @@ async function installGate(context, source, copyDir, archiveDir) {
     const request = route.request();
     const item = { url: request.url(), method: request.method(), type: request.resourceType(), at: new Date().toISOString() };
     if (!/^https?:/.test(item.url)) return route.continue();
+    if (state.phase === 'replay' && request.serviceWorker() && item.url === source && item.method === 'GET') return route.continue();
     if (networkDecision(state, item)) {
       if (item.type === 'document') state.documentUsed = true;
       if (copyDir) {
@@ -104,9 +106,14 @@ async function installGate(context, source, copyDir, archiveDir) {
   });
   return {
     audit,
+    async onlineForWorker() { state.phase = 'replay'; await context.setOffline(false); },
     async saveResources() {
       await Promise.all(assetTasks);
-      if (archiveDir) await fs.writeFile(path.join(archiveDir, 'response-resources.json'), JSON.stringify(assets, null, 2));
+      if (archiveDir) {
+        await fs.writeFile(path.join(archiveDir, 'response-resources.json'), JSON.stringify(assets, null, 2));
+        const map = Object.fromEntries(assets.filter(a => a.file && a.status === 200).map(a => [a.url, { file: a.file, sha256: a.sha256, type: a.contentType }]));
+        await fs.writeFile(path.join(archiveDir, 'resources.json'), JSON.stringify(map, null, 2));
+      }
       return assets;
     },
     async freeze(page) {
@@ -120,11 +127,101 @@ async function installGate(context, source, copyDir, archiveDir) {
       } finally { await session.detach(); }
       const until = Date.now() + 5000;
       while (audit.pending.size && Date.now() < until) await pause(100);
-      if (audit.pending.size || audit.webSockets) throw Error('Isolation non démontrée : requête en cours ou WebSocket observé. Aucun clic.');
-      return { offlineAt: new Date().toISOString(), pending: 0, webSockets: 0, allowedBeforeClick: audit.allowed.length };
+      if (audit.pending.size) throw Error('Isolation non démontrée : requête en cours. Aucun clic.');
+      return { offlineAt: new Date().toISOString(), pending: 0, blockedWebSocketAttempts: audit.webSockets, allowedBeforeClick: audit.allowed.length };
     },
   };
 }
+// Attach directly to the real extension worker. This session never evaluates a
+// fetch or a capture: it gates network traffic and records independent evidence.
+async function installWorkerGate(context, worker, url) {
+  const browser = await context.browser().newBrowserCDPSession();
+  const target = (await browser.send('Target.getTargets')).targetInfos.find(t => t.type === 'service_worker' && t.url === worker.url());
+  if (!target) throw Error('Cible CDP du worker absente.');
+  const { sessionId } = await browser.send('Target.attachToTarget', { targetId: target.targetId });
+  let sequence = 0, armed = false, consumed = false;
+  const pending = new Map();
+  const audit = { target: { type: target.type, url: target.url }, allowed: [], blocked: [], requests: [], extraInfo: [], responses: [], failures: [], errors: [] };
+  function command(method, params = {}) {
+    const id = ++sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(Error('Délai CDP worker : ' + method)); }, 5000);
+      pending.set(id, { resolve, reject, timer });
+      browser.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params }) }).catch(reject);
+    });
+  }
+  const headers = values => ({ names: Object.keys(values || {}), cookie: Object.keys(values || {}).some(k => k.toLowerCase() === 'cookie'), referer: Object.keys(values || {}).some(k => k.toLowerCase() === 'referer') });
+  browser.on('Target.receivedMessageFromTarget', event => {
+    if (event.sessionId !== sessionId) return;
+    const message = JSON.parse(event.message);
+    if (message.id) {
+      const item = pending.get(message.id); if (!item) return;
+      clearTimeout(item.timer); pending.delete(message.id);
+      if (message.error) item.reject(Error(message.error.message)); else item.resolve(message.result);
+      return;
+    }
+    const p = message.params;
+    if (message.method === 'Fetch.requestPaused') {
+      const item = { url: p.request.url, method: p.request.method, networkId: p.networkId, at: new Date().toISOString(), headers: headers(p.request.headers) };
+      const permit = armed && !consumed && item.url === url && item.method === 'GET';
+      if (permit) { consumed = true; audit.allowed.push(item); } else audit.blocked.push(item);
+      command(permit ? 'Fetch.continueRequest' : 'Fetch.failRequest', { requestId: p.requestId, ...(permit ? {} : { errorReason: 'BlockedByClient' }) }).catch(e => audit.errors.push(e.message));
+    }
+    if (message.method === 'Network.requestWillBeSent') audit.requests.push({ requestId: p.requestId, url: p.request.url, method: p.request.method, headers: headers(p.request.headers), initiator: p.initiator.type });
+    if (message.method === 'Network.requestWillBeSentExtraInfo') audit.extraInfo.push({ requestId: p.requestId, headers: headers(p.headers), associatedCookies: p.associatedCookies?.map(c => ({ blockedReasons: c.blockedReasons })) });
+    if (message.method === 'Network.responseReceived') audit.responses.push({ requestId: p.requestId, url: p.response.url, status: p.response.status, fromDiskCache: p.response.fromDiskCache, fromServiceWorker: p.response.fromServiceWorker });
+    if (message.method === 'Network.loadingFailed') audit.failures.push({ requestId: p.requestId, errorText: p.errorText, blockedReason: p.blockedReason });
+  });
+  await command('Network.enable');
+  await command('Fetch.enable', { patterns: [{ urlPattern: 'http*', requestStage: 'Request' }] });
+  return { audit, arm() { if (armed || consumed) throw Error('Retry interdit.'); armed = true; } };
+}
+async function replayOnce(context, notebook, gate, workerGate, record, out, checkpoint, result) {
+  const replay = { attempted: false, recordId: record.id, status: 'Préparation' };
+  result.replay = replay;
+  // No merchant target remains when connectivity is restored. The context gate
+  // rejects every page request; CDP permits only one exact worker GET.
+  for (const page of context.pages()) if (page !== notebook) await page.close();
+  if (context.pages().some(page => /^https?:/.test(page.url()))) throw Error('Onglet marchand encore ouvert.');
+  if (context.serviceWorkers().some(worker => !worker.url().startsWith('chrome-extension://'))) throw Error('Worker marchand encore présent.');
+  await notebook.reload();
+  const button = notebook.getByRole('button', { name: 'Revérifier une fois', exact: true });
+  if (await button.count() !== 1) throw Error('Revérification ambiguë : pas de clic.');
+  await button.click({ trial: true });
+  replay.merchantTabsClosedAt = new Date().toISOString();
+  workerGate.arm();
+  await gate.onlineForWorker();
+  replay.attempted = true;
+  replay.clickedAt = new Date().toISOString();
+  await checkpoint(); // Durable attempt marker precedes the only click.
+  await button.click();
+  await notebook.getByRole('button', { name: 'Revérification effectuée', exact: true }).waitFor({ timeout: 25000 });
+  const ledger = await waitFor(async () => {
+    const reply = await listRecords(notebook);
+    return reply.records.find(row => row.id === record.id)?.check ? reply : null;
+  }, 'Constat non reçu après le clic unique ; aucun retry.', 25000);
+  replay.ledger = ledger;
+  const checked = ledger.records.find(row => row.id === record.id);
+  replay.status = checked.check.status;
+  replay.check = checked.check;
+  replay.retryDisabled = await notebook.getByRole('button', { name: 'Revérification effectuée', exact: true }).isDisabled();
+  await pause(500);
+  replay.httpStatus = workerGate.audit.responses.find(r => r.url === record.url)?.status ?? null;
+  replay.getCount = workerGate.audit.allowed.length;
+  if (checked.check.httpStatus !== undefined && checked.check.httpStatus !== replay.httpStatus) throw Error('Statut HTTP registre/CDP différent.');
+  replay.headers = workerGate.audit.extraInfo.filter(e => workerGate.audit.allowed.some(a => a.networkId === e.requestId)).map(e => e.headers);
+  if (!replay.retryDisabled) throw Error('Bouton de retry encore actif.');
+  if (replay.getCount !== 1) throw Error('GET unique non démontré.');
+  if (!replay.headers.length) replay.headerEvidence = 'ExtraInfo absent ; cookies/référent non démontrés.';
+  else if (replay.headers.some(h => h.cookie || h.referer)) throw Error('Cookie ou référent observé sur le GET.');
+  const downloadEvent = notebook.waitForEvent('download');
+  await notebook.getByRole('button', { name: 'Exporter la pièce', exact: true }).click();
+  await (await downloadEvent).saveAs(path.join(out, 'piece.txt'));
+  await notebook.screenshot({ path: path.join(out, 'notebook-after-replay.png'), fullPage: true });
+  await checkpoint();
+  return replay;
+}
+
 async function waitFor(read, message, timeout = 10000) {
   const deadline = Date.now() + timeout;
   do { const value = await read(); if (value) return value; await pause(150); } while (Date.now() < deadline);
@@ -194,9 +291,12 @@ async function listRecords(notebook) {
 async function observe(page) {
   // Read-only DOM observations for diagnosing omissions; never sent to the ledger.
   return page.evaluate(() => ({
-    url: location.href, title: document.title, heading: document.querySelector('h1')?.innerText,
+    url: location.href, title: document.title, merchantJs: document.body.dataset.merchantJs, heading: document.querySelector('h1')?.innerText,
     visibleText: document.body.innerText,
-    passwordFields: [...document.querySelectorAll('input[type=password]')].map(e => ({ visible: !!e.getClientRects().length })),
+    passwordFields: [...document.querySelectorAll('input[type=password]')].map(e => ({
+      hasLayoutBox: !!e.getClientRects().length,
+      ancestors: [...(function* () { for (let a = e; a; a = a.parentElement) yield a; })()].map(a => { const s = getComputedStyle(a); return { tag: a.tagName, class: a.className, display: s.display, visibility: s.visibility, opacity: s.opacity, pointerEvents: s.pointerEvents }; }),
+    })),
     structuredOffers: [...document.querySelectorAll('script[type="application/ld+json"]')].map(e => e.textContent),
     controls: [...document.querySelectorAll('button,a[href],[role=button],input[type=submit]')].filter(e => e.getClientRects().length).map(e => ({
       tag: e.tagName, text: e.innerText || e.value || '', aria: e.getAttribute('aria-label'), disabled: !!e.disabled,
@@ -228,15 +328,17 @@ async function chooseCandidate(candidates, out, interactive) {
     return candidates[Number(answer)];
   } finally { terminal.close(); }
 }
-async function runSite(source, extension, out, interactive) {
+async function runSite(source, extension, out, interactive, options = {}) {
   const { chromium } = require('playwright');
   const started = performance.now();
   const result = { name: source.name, source: source.url, startedAt: new Date().toISOString(),
-    mode: source.copyDir ? 'Contre-épreuve locale : corps HTTP original + CSS/ressources MHTML déjà reçus, servis à URL effective réelle par interception ; navigateur hors ligne dès le départ ; aucun nouveau contact marchand ; JS marchand désactivé.' : 'Document HTTPS original ; JS marchand désactivé ; ressources passives de même origine ; réseau hors ligne avant permission/clic ; extension isolée inchangée.',
+    javascript: !!options.javascript,
+    mode: options.javascript ? 'HTTPS original ; JavaScript actif et ressources ordinaires GET, tous domaines ; POST, WebSocket, service workers marchands et routes de commande bloqués ; hors ligne avant clic.' : source.copyDir ? 'Contre-épreuve locale : corps HTTP original + CSS/ressources MHTML déjà reçus, servis à URL effective réelle par interception ; navigateur hors ligne dès le départ ; aucun nouveau contact marchand ; JS marchand désactivé.' : 'Document HTTPS original ; JS marchand désactivé ; ressources passives de même origine ; réseau hors ligne avant permission/clic ; extension isolée inchangée.',
     replay: 'Non demandé : capture au clic seulement.', status: 'not-started' };
   const profile = path.join(out, 'profile');
   await prepareProfile(profile);
-  let context, gate;
+  let context, gate, workerGate;
+  const checkpoint = async () => fs.writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
   try {
     if (source.copyDir) {
       result.copyDir = source.copyDir;
@@ -251,16 +353,18 @@ async function runSite(source, extension, out, interactive) {
     }
     context = await chromium.launchPersistentContext(profile, {
       executablePath: process.env.CHROMIUM_PATH, channel: 'chromium', headless: false,
-      viewport: { width: 1280, height: 900 }, locale: 'fr-FR',
-      args: [...(source.copyDir ? ['--host-resolver-rules=MAP * ~NOTFOUND'] : []), '--load-extension=' + extension, '--disable-extensions-except=' + extension,
+      viewport: { width: 1280, height: 900 }, locale: 'fr-FR', serviceWorkers: 'block',
+      args: [ '--load-extension=' + extension, '--disable-extensions-except=' + extension,
         '--disable-gpu', '--disable-webgpu', '--disable-background-networking', '--disable-quic'],
     });
     result.browser = context.browser().version();
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 10000 });
     const page = context.pages()[0];
-    gate = await installGate(context, source.url, source.copyDir, out);
+    workerGate = await installWorkerGate(context, worker, source.url);
+    gate = await installGate(context, source.url, source.copyDir, out, !!options.javascript);
     const loadStart = performance.now();
-    const response = await page.goto(source.url, { waitUntil: 'load', timeout: 30000 });
+    const response = await page.goto(source.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    if (response?.ok() && options.javascript) await pause(options.readMs ?? 8000);
     result.loadMs = Math.round(performance.now() - loadStart);
     result.httpStatus = response?.status();
     const body = response ? await response.body() : null;
@@ -268,17 +372,29 @@ async function runSite(source, extension, out, interactive) {
     if (source.copyDir && result.responseSha256 !== source.sourceResponseSha256) throw Error('Corps servi différent du document reçu : aucun clic.');
     if (body) await fs.writeFile(path.join(out, 'received.html'), body);
     result.finalUrl = page.url();
+    result.initialRefusal = result.httpStatus === 403 || result.httpStatus === 429;
+    result.javascriptExecution = { disabledByCDP: !options.javascript, ...await page.evaluate(() => ({ scriptElements: document.scripts.length, loadedScripts: performance.getEntriesByType('resource').filter(e => e.initiatorType === 'script').map(e => e.name) })) };
+    await checkpoint();
     result.isolation = await gate.freeze(page);
     result.receivedResources = await gate.saveResources();
     await pause(5000); // Human reading interval, while already offline.
+    if (options.javascript && response?.ok()) {
+      const decline = page.getByRole('button', { name: /^(Tout refuser|Refuser tout|Continuer sans accepter|Refuser les cookies|Je refuse)$/i }).filter({ visible: true });
+      if (await decline.count() === 1 && await decline.isEnabled()) {
+        result.cookieConsent = { action: 'refus par bouton existant, hors ligne', label: await decline.innerText() };
+        await decline.click({ timeout: 3000 });
+        await pause(1200);
+      }
+    }
     result.observed = await observe(page);
     await fs.writeFile(path.join(out, 'rendered-before-click.html'), await page.content());
     await fs.writeFile(path.join(out, 'observed-before-click.json'), JSON.stringify(result.observed, null, 2));
     await archiveRenderedPage(page, path.join(out, 'loaded.mhtml'));
     await page.screenshot({ path: path.join(out, 'loaded.png') });
     if (!response?.ok()) throw Error('Chargement HTTP ' + result.httpStatus + ' : aucun contournement.');
-    if (/captcha|verify you are human|access denied|vérifiez que vous êtes humain/i.test(result.observed.title + '\n' + result.observed.visibleText.slice(0,2000)))
-      throw Error('Barrière visible : aucun contournement.');
+    if (/captcha|verify you are human|access denied|vérifiez que vous êtes humain|just a moment|checking your browser/i.test(result.observed.title + '\n' + result.observed.visibleText.slice(0,2000))) {
+      result.initialRefusal = true; throw Error('Barrière visible : aucun contournement.');
+    }
     if (new URL(page.url()).origin !== new URL(source.url).origin) throw Error('Changement d’origine : pas de clic.');
     if (page.url().replace(/\/$/, '') !== source.url.replace(/\/$/, '')) throw Error('URL différente de la fiche prévue.');
     // Visible, enabled, existing merchant controls only. Never force or rename.
@@ -301,6 +417,7 @@ async function runSite(source, extension, out, interactive) {
       if (await target.count() !== 1) throw Error('Sélecteur de fiche ambigu.');
       for (const candidate of candidates) if (await candidate.control.evaluate((e, selector) => e.matches(selector), source.selector)) selected.push(candidate);
     }
+    if (!selected.length) throw Error('Sélecteur absent des boutons visibles et activés.');
     const chosen = await chooseCandidate(selected, out, interactive);
     try { result.permission = await enableShop(context, worker, page); }
     catch (error) { result.permission = { nativePermission: false, error: error.message }; }
@@ -329,7 +446,18 @@ async function runSite(source, extension, out, interactive) {
     result.buttonHtmlSha256 = sha(await button.evaluate(e => e.outerHTML));
     result.clickedAt = new Date().toISOString();
     const clickStart = performance.now();
+    if (!result.scriptActive) throw Error('Script de capture non actif : aucun clic.');
+    const merchantTabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url)?.id, page.url());
+    await worker.evaluate(async tabId => chrome.scripting.executeScript({ target: { tabId }, func: () => {
+      globalThis.__fieldProbeClicks = [];
+      document.addEventListener('click', event => {
+        globalThis.__fieldProbeClicks.push({ trusted: event.isTrusted, text: event.target.closest('button,a,input,[role=button]')?.textContent?.trim() });
+        event.preventDefault(); // No submission/navigation; no DOM or measurement changes.
+      }, { capture: true });
+    } }), merchantTabId);
     await button.click({ timeout: 3000, noWaitAfter: true });
+    result.clickEvents = await worker.evaluate(async tabId => (await chrome.scripting.executeScript({ target: { tabId }, func: () => globalThis.__fieldProbeClicks }))[0]?.result, merchantTabId);
+    if (!result.clickEvents?.some(event => event.trusted)) throw Error('Clic trusted non démontré.');
     result.clickMs = Math.round(performance.now() - clickStart);
     await pause(1800);
     result.ledger = await listRecords(notebook);
@@ -338,12 +466,18 @@ async function runSite(source, extension, out, interactive) {
     if (gate.audit.allowed.length !== result.isolation.allowedBeforeClick) throw Error('Invariant réseau violé après isolation.');
     result.missing = ['price', 'crossedPrice', 'fees', 'terms', 'stock', 'timer'].filter(k => !result.ledger.records.some(r => r.original.measures[k]));
     result.reason = result.ledger.records.length ? 'Champs absents à examiner contre le document observé ; aucune valeur complétée par le pilote.' : 'Clic effectué ; carnet vide. Cause non établie sans analyse des exclusions et du document.';
+    await checkpoint();
+    if (result.ledger.records.length && options.replay) {
+      result.replay = await replayOnce(context, notebook, gate, workerGate, result.ledger.records[0], out, checkpoint, result);
+    } else result.replay = { status: result.ledger.records.length ? 'Non demandé pour ce mode' : 'Rejeu impossible : aucune capture authentique.' };
   } catch (error) {
     result.error = error.message;
     if (result.status === 'not-started') result.status = 'blocked-or-unavailable';
   } finally {
     if (gate) result.network = { allowed: gate.audit.allowed, blocked: gate.audit.blocked, webSockets: gate.audit.webSockets };
     if (gate) result.css = { loaded: gate.audit.allowed.filter(r => r.type === 'stylesheet'), missing: gate.audit.blocked.filter(r => r.type === 'stylesheet') };
+    if (workerGate) result.workerNetwork = workerGate.audit;
+    if (!result.ledger?.records.length) result.replay = { status: 'Rejeu impossible : aucune capture authentique.' };
     if (context) await context.close();
     await fs.rm(profile, { recursive: true, force: true });
     result.elapsedMs = Math.round(performance.now() - started);
@@ -356,16 +490,17 @@ function report(metadata) {
   const rows = metadata.results.map(r => [r.name, r.source, `${r.httpStatus ?? 'inconnu'} / ${r.status}`,
     r.mode, r.label, r.scriptActive ? 'Actif (marqueur isolé)' : `Inactif ou non confirmé : ${r.permission?.error || r.error || 'cause inconnue'}`,
     r.ledger?.records.map(row => JSON.stringify(row.original.measures)).join('; ') || 'Aucune',
+    JSON.stringify(r.replay || {}),
     r.missing?.join(', '), r.error || r.reason, `${r.elapsedMs} ms ; clic → lecture ${r.clickToReadMs ?? '—'} ms`,
     r.ledger?.records.map(row => row.original.hash).join('; '), r.responseSha256]);
-  return `Bilan : seules les fiches publiques et les mesures agrégées figurent ici ; copies et journaux restent dans /tmp.\n\n# Essai ponctuel — capture uniquement\n\nArchive SHA-256 : ${metadata.archiveSha256}\n\nPilote SHA-256 : ${metadata.scriptSha256}\n\n` +
-    '| Boutique | Source | Chargement / résultat | Conditions / origine | Libellé | Script | Retenu via PT_LIST | Manquant | Raison observée ou incertaine | Temps | SHA registre | SHA réponse HTTP |\n' +
-    '|---|---|---|---|---|---|---|---|---|---|---|---|\n' + rows.map(row => '| ' + row.map(cell).join(' | ') + ' |').join('\n') +
-    '\n\nLes données de recherche ne sont pas des mesures du carnet. Absence de mesure ≠ absence sur la fiche. SHA local ≠ certification du marchand. Aucun rejeu réseau du carnet demandé.\n';
+  return `Bilan : seules les fiches publiques et les mesures agrégées figurent ici ; copies et journaux restent dans /tmp.\n\n# Essai ponctuel — clic authentique et revérification unique\n\nArchive SHA-256 : ${metadata.archiveSha256}\n\nPilote SHA-256 : ${metadata.scriptSha256}\n\n` +
+    '| Boutique | Source | Chargement / résultat | Conditions / origine | Libellé | Script | Retenu via PT_LIST | Rejeu via bouton | Manquant | Raison observée ou incertaine | Temps | SHA registre | SHA réponse HTTP |\n' +
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|\n' + rows.map(row => '| ' + row.map(cell).join(' | ') + ' |').join('\n') +
+    '\n\nLes données de recherche ne sont pas des mesures du carnet. Absence de mesure ≠ absence sur la fiche. SHA local ≠ certification du marchand. Une seule revérification par boutique si une capture existe ; code HTTP et en-têtes indépendants dans workerNetwork.\n';
 }
 async function main() {
   const args = process.argv.slice(2);
-  if (!args.length || args.includes('--help')) { console.log('Après signal : --archive /chemin/candidat.zip --sources /tmp/sources.json --out /tmp/nouveau-run\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp.'); return; }
+  if (!args.length || args.includes('--help')) { console.log('Après signal : --archive /chemin/candidat.zip --sources /tmp/sources.json --out /tmp/nouveau-run --authorize-replay-sha SHA\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp.'); return; }
   const options = Object.fromEntries(Array.from({ length: args.length / 2 }, (_, n) => [args[2*n], args[2*n+1]]));
   for (const key of ['--archive', '--sources', '--out']) if (!options[key]) throw Error(key + ' requis.');
   if (!process.env.FIELD_DISPLAY || process.env.FIELD_DISPLAY !== process.env.DISPLAY) throw Error('Écran isolé requis.');
@@ -395,17 +530,31 @@ async function main() {
   const metadata = { archive, archiveSha256, scriptSha256: sha(await fs.readFile(__filename)), sources,
     startedAt: new Date().toISOString(), captureOnly: true, results: [] };
   await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
+  if (options['--authorize-replay-sha'] !== archiveSha256) throw Error('Signal ZIP final requis : --authorize-replay-sha doit être son SHA.');
+  metadata.captureOnly = false;
   for (let n = 0; n < sources.length; n++) {
+    const source = sources[n];
     const dir = path.join(out, String(n + 1)); await fs.mkdir(dir);
-    const result = await runSite(sources[n], extension, dir, options['--interactive'] === 'yes');
-    metadata.results.push(result);
-    await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
-    await fs.writeFile(path.join(out, 'report.md'), report(metadata));
-    console.log(JSON.stringify({ site: sources[n].name, status: result.status, error: result.error, elapsedMs: result.elapsedMs }));
-    if (metadata.results.filter(r => r.scriptActive && r.clickedAt && r.clickMs !== undefined).length >= 5) break;
+    const jsDir = path.join(dir, 'js'); await fs.mkdir(jsDir);
+    const liveSource = { ...source }; delete liveSource.copyDir; delete liveSource.sourceResponseSha256;
+    const active = await runSite(liveSource, extension, jsDir, options['--interactive'] === 'yes', { javascript: true, replay: true });
+    metadata.results.push(active);
+    const save = async () => {
+      await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
+      await fs.writeFile(path.join(out, 'report.md'), report(metadata));
+    };
+    await save();
+    if (!active.initialRefusal && active.httpStatus === 200 && active.responseSha256) {
+      const staticDir = path.join(dir, 'no-js'); await fs.mkdir(staticDir);
+      const staticSource = source.copyDir ? source : { ...source, copyDir: jsDir, sourceResponseSha256: active.responseSha256 };
+      const passive = await runSite(staticSource, extension, staticDir, options['--interactive'] === 'yes', { replay: !active.replay?.attempted });
+      metadata.results.push(passive);
+    } else metadata.results.push({ name: source.name, source: source.url, mode: 'Sans JS', status: 'skipped', reason: 'Refus ou document initial indisponible : aucune seconde visite ni autre mode.', replay: { status: 'Rejeu impossible' } });
+    await save();
+    console.log(JSON.stringify({ site: source.name, status: active.status, replay: active.replay?.status, error: active.error }));
     if (n + 1 < sources.length) await pause(15000);
   }
   console.log(JSON.stringify({ archiveSha256, out }));
 }
-module.exports = { networkDecision, validateSources, safeZipEntries, prepareProfile, installGate };
+module.exports = { networkDecision, validateSources, safeZipEntries, prepareProfile, installGate, installWorkerGate, runSite };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
