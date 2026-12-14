@@ -1,9 +1,10 @@
 /** Pure, conservative extraction shared by the content entry and inert popup parsing. */
-export type Measures = Partial<Record<'price'|'crossedPrice'|'timer'|'stock'|'terms'|'fees'|'product', string>>;
+export type Measures = Partial<Record<'price'|'crossedPrice'|'timer'|'stock'|'terms'|'fees'|'product'|'shippingOffer'|'deliveryTime'|'returns', string>>;
 
 const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim();
 const fold = (text: string): string => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 import { personal, sensitive } from './url';
+import { independentStatements, shopStatements, statementFamily, statementKey, statementStart, statementText, unknownFollowing } from './offer-statements';
 export { allowedPage } from './url';
 
 // A hidden login modal is common on public product pages. Only rendering evidence
@@ -57,9 +58,13 @@ function ignored(element: Element): boolean {
   }
   return false;
 }
-function textOf(element: Element): string {
-  if (ignored(element)) return '';
-  return normalize(Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? textOf(node as Element) : '').join(' '));
+function textOf(element: Element, cache?: Map<Element, string>): string {
+  const cached = cache?.get(element);
+  if (cached !== undefined) return cached;
+  if (ignored(element)) { cache?.set(element, ''); return ''; }
+  const text = normalize(Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? textOf(node as Element, cache) : '').join(' '));
+  cache?.set(element, text);
+  return text;
 }
 
 /** These labels identify an offer at an action, never evidence of a purchase. */
@@ -105,6 +110,11 @@ function productName(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = normalize(value);
   return text && text.length <= 120 && !personal.test(fold(text)) && !/[<>]/.test(text) ? text : undefined;
+}
+function sameProductName(a: string | undefined, b: string): boolean {
+  // Only typographic separators surrounded by spaces; never SKU punctuation.
+  const separators = (name: string) => name.replace(/ ([–—])(?= )/g, ' -');
+  return !!a && separators(a) === separators(b);
 }
 function availability(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -229,7 +239,9 @@ export function extractMeasures(root: ParentNode, selectedControl?: Element): Me
   return extractScope(root, scope, contexts, !!selectedControl, heading);
 }
 
-function extractScope(root: ParentNode, scope: Element | null | undefined, contexts: Element[], contextual: boolean, heading?: Element): Measures {
+function extractScope(root: ParentNode, scope: Element | null | undefined, contexts: Element[], contextual: boolean, heading?: Element, replayName?: string): Measures {
+  const textCache = new Map<Element, string>();
+  const readText = (element: Element) => textOf(element, textCache);
   const metadata = structured(contextual ? scope! : root);
   const result = { ...metadata.measures };
   if (!scope) return metadata.ambiguous ? {} : result;
@@ -237,19 +249,35 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   const prices: string[] = [], totals: string[] = [], crossed: string[] = [], timers: string[] = [], stocks: string[] = [], terms: string[] = [], fees: string[] = [];
   let hasTotal = false, invalidPrice = false;
   const lines: string[] = [];
-  const walk = (element: Element): void => {
+  const statements: string[] = [];
+  const walk = (element: Element, policiesBlocked = false): void => {
     if (ignored(element) || element.matches('button,a,[role="button"],aside') || otherContexts.includes(element)) return;
-    if (element.matches('del,s')) { crossed.push(...readMoney(textOf(element))); return; }
+    const whole = readText(element);
+    if (statementStart(whole) && !element.querySelector('button,[role="button"],h1,h2,input,select') &&
+        !independentStatements(element, readText)) {
+      const complete = unknownFollowing(element, readText) ? statementText(whole) + ' [qualification inconnue]' : statementText(whole);
+      const legacyFee = /^livraison gratuite[.!]?$/i.test(complete) || new RegExp(`^livraison\\s*:?\\s*${moneyPattern}[.!]?$`, 'i').test(complete);
+      if (statementKey(complete) || legacyFee) {
+        if (!policiesBlocked) { lines.push(complete); statements.push(complete); }
+        return;
+      }
+      // An unknown qualifier cancels this policy, not independent descendant
+      // prices, charged fees, cancellation terms, timers or crossed prices.
+      if (!policiesBlocked) statements.push(complete);
+      policiesBlocked = true;
+      if (!element.querySelector('div,p,section,article,li,tr,del,s')) return;
+    }
+    if (element.matches('del,s')) { crossed.push(...readMoney(readText(element))); return; }
     // Table rows preserve the relationship between label and amount.
-    if (element.matches('tr')) { lines.push(textOf(element)); return; }
+    if (element.matches('tr')) { lines.push(readText(element)); return; }
     let line = '';
     const flush = (): void => { if (line.trim()) lines.push(normalize(line)); line = ''; };
     for (const node of Array.from(element.childNodes)) {
       if (node.nodeType === 3) line += node.textContent || '';
       else if (node.nodeType === 1) {
         const child = node as Element;
-        if (child.matches('div,p,section,article,form,li,ul,ol,dl,dt,dd,table,thead,tbody,tfoot,tr,br,del,s,aside')) { flush(); walk(child); }
-        else if (!child.matches('button,a,[role="button"]')) line += ' ' + textOf(child);
+        if (child.matches('div,p,section,article,form,li,ul,ol,dl,dt,dd,table,thead,tbody,tfoot,tr,br,del,s,aside')) { flush(); walk(child, policiesBlocked); }
+        else if (!child.matches('button,a,[role="button"]')) line += ' ' + readText(child);
       }
     }
     flush();
@@ -261,7 +289,7 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
     if (timer) timers.push(timer[1]!);
     const stock = /\b(?:plus que|il reste|seulement)\s+\d{1,5}\s+(?:articles?|produits?|pieces?|pièces?|places?|chambres?)(?:\s+(?:en stock|disponibles?))?\b/i.exec(line);
     if (stock) stocks.push(stock[0]);
-    else if (/^(?:en stock|rupture de stock|indisponible|out of stock|in stock)$/i.test(line)) stocks.push(line);
+    else if (/^(?:disponibilit[ée]\s*:\s*)?(?:en stock|rupture de stock|indisponible|out of stock|in stock)$/i.test(line)) stocks.push(line.replace(/^disponibilit[ée]\s*:\s*/i, ''));
     // Full-line matching preserves negations and excludes personal exceptions.
     if (/^(?:(?:annulation|cancellation)\s+(?:gratuite|payante|sans frais|non remboursable|impossible|free|non-refundable)(?:\s+(?:sous|jusqu['’]à|avant|within)\s+\d{1,3}\s+(?:jours?|heures?|days?|hours?))?|retours?\s+(?:gratuits?|payants?|sans frais|impossibles?)(?:\s+(?:sous|pendant|dans les)\s+\d{1,3}\s+jours?)?)[.!]?$/i.test(line)) terms.push(line);
     if (/^total\b|^montant (?:total|[àa] payer)\b/i.test(line)) {
@@ -275,7 +303,7 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
     const fee = new RegExp(`^(frais(?: de (?:livraison|service|dossier|reservation|réservation|retour))?|livraison|shipping|delivery fee)\\s*:?\\s*${moneyPattern}[.!]?$`, 'i').exec(line);
     if (fee) fees.push(`${fee[1]} : ${money(fee[2], fee[3])}`);
     else if (/^(?:sans frais|livraison gratuite|free shipping|aucun frais)[.!]?$/i.test(line)) fees.push(line);
-    else if (!timer && !stock && !/^(?:annulation|cancellation|retour|frais|livraison|shipping|delivery|sous-total)\b/i.test(line)) {
+    else if (!timer && !stock && !/^(?:annulation|cancellation|retours?|remboursement|satisfait|frais|port|livraison|shipping|delivery|sous-total)\b/i.test(line)) {
       const priceText = line.replace(/^prix(?: TTC| de vente)?\s*:?\s*/i, '').replace(/^[^—–]+ [—–] /, '');
       const amounts = readMoney(priceText);
       const competing = Array.from(line.matchAll(new RegExp(moneyPattern, 'gi'))).length > 1;
@@ -287,7 +315,10 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   if (hasTotal) {
     for (const key of Object.keys(result)) delete result[key as keyof Measures];
     crossed.length = 0; stocks.length = 0;
-  } else if (metadata.ambiguous || invalidPrice || new Set(prices).size > 1) return {};
+  } else if (metadata.ambiguous) return {};
+  else if (invalidPrice || new Set(prices).size > 1) {
+    return replayName ? replayGlobalConditions(root, scope, contexts, heading, replayName, readText) : {};
+  }
   for (const [key, values] of Object.entries({ crossedPrice: crossed, timer: timers, stock: stocks, terms, fees })) {
     const value = unique(values);
     if (value) result[key as keyof Measures] = value;
@@ -295,19 +326,56 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   const price = unique(hasTotal ? totals : prices);
   if (!hasTotal && contextual && heading && scope.contains(heading) && !otherContexts.some(other => other.contains(heading))) {
     const global = globalProduct(root);
-    const name = productName(textOf(heading));
-    if (!global.ambiguous && name && global.measures.product === name) {
+    const name = productName(readText(heading));
+    if (!global.ambiguous && name && sameProductName(global.measures.product, name)) {
       if ((price && global.measures.price && price !== global.measures.price) ||
           (result.price && global.measures.price && result.price !== global.measures.price) ||
-          (result.product && result.product !== name)) return {};
+          (result.product && !sameProductName(result.product, name))) return {};
       Object.assign(result, { ...global.measures, ...result });
     }
   }
   if (price && result.price && price !== result.price) return {};
   if (price && !result.price) result.price = price;
+  if (result.price) {
+    statements.push(...shopStatements(root, scope, contexts, readText));
+    for (const key of ['shippingOffer', 'deliveryTime', 'returns'] as const) {
+      const values = statements.filter(line => statementFamily(line) === key);
+      const value = values.every(line => !personal.test(fold(line)) && statementKey(line) === key) ? unique(values) : undefined;
+      if (value && value !== result.terms && value !== result.fees) result[key] = value;
+    }
+  }
   return result;
 }
 
+
+/** A price conflict cannot erase independently attributable shop conditions.
+ * This path is replay-only and deliberately returns no price, stock or fees. */
+function replayGlobalConditions(root: ParentNode, scope: Element, contexts: Element[], heading: Element | undefined,
+  name: string, read: (element: Element) => string): Measures {
+  const metadata = structured(root);
+  if (metadata.ambiguous || !heading || !scope.contains(heading) ||
+      !sameProductName(productName(read(heading)), name) || !sameProductName(metadata.measures.product, name) || !metadata.measures.price) return {};
+  // Require one visible price atom corroborating this single Product/Offer. A
+  // different metadata price or a malformed amount is not identity evidence.
+  const atoms = Array.from(scope.querySelectorAll('p,span,bdi'));
+  if (!atoms.some(element => readMoney(read(element)).includes(metadata.measures.price!))) return {};
+  const completeText = (element: Element): string => {
+    const visible = read(element);
+    // Hidden text could be a qualification. No partial replay through that gap,
+    // including live CSS; external CSS remains unresolved in an inert document.
+    return normalize(headingText(element)) === visible ? visible : '';
+  };
+  const statements = shopStatements(root, scope, contexts, completeText);
+  const result: Measures = {};
+  for (const key of ['shippingOffer', 'deliveryTime', 'returns'] as const) {
+    const values = statements.filter(line => statementFamily(line) === key);
+    if (!values.length) continue;
+    const value = unique(values);
+    if (!value || values.some(line => personal.test(fold(line)) || statementKey(line) !== key)) return {};
+    result[key] = value;
+  }
+  return Object.keys(result).length ? { product: name, ...result } : {};
+}
 
 /** Replay needs the original identity; anonymous baskets and ambiguous names stay unknown. */
 export function extractMeasuresForReplay(root: ParentNode, original: Measures): Measures {
@@ -316,13 +384,13 @@ export function extractMeasuresForReplay(root: ParentNode, original: Measures): 
   const { controls, heading, controlContexts, contexts } = layout(root);
   if (!controls.length) {
     const metadata = structured(root);
-    return !metadata.ambiguous && metadata.measures.product === name ? metadata.measures : {};
+    return !metadata.ambiguous && sameProductName(metadata.measures.product, name) ? { ...metadata.measures, product: name } : {};
   }
   const matches: Measures[] = [];
   for (const scope of contexts) {
     if (Array.from(controlContexts.values()).filter(value => value === scope).length !== 1) continue;
-    const measures = extractScope(root, scope, contexts, true, heading);
-    if (measures.product === name && Object.keys(measures).some(key => key !== 'product')) matches.push(measures);
+    const measures = extractScope(root, scope, contexts, true, heading, name);
+    if (sameProductName(measures.product, name) && Object.keys(measures).some(key => key !== 'product')) matches.push({ ...measures, product: name });
   }
   return matches.length === 1 ? matches[0]! : {};
 }

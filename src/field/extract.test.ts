@@ -251,8 +251,8 @@ describe('selected offer attribution boundaries', () => {
     expect(capture(`<section><ul><li>49 € <del>79 €</del><p>Plus que 3 articles en stock</p></li><li>9 €</li></ul>
       <p>Total : 58 €</p><button>Commander</button></section>`)).toEqual({ price: '58 EUR' });
   });
-  test.each(['Retour gratuit sauf produits soldés', 'Retour gratuit pendant 30 jours sauf exceptions', 'Livraison gratuite dès 50 €'])('does not shorten qualified promises: %s', line => {
-    expect(capture(`<section><p>49 €</p><p>${line}</p><button>Commander</button></section>`)).toEqual({ price: '49 EUR' });
+  test.each(['Retour gratuit sauf produits soldés', 'Livraison gratuite dès 50 €'])('does not shorten qualified promises: %s', line => {
+    expect(capture(`<section><p>49 €</p><p>${line}</p><button>Commander</button></section>`)).toEqual({ price: '49 EUR', [line.startsWith('Retour') ? 'returns' : 'shippingOffer']: line });
   });
   test('CSS can make hidden attributes visible again, so the password still blocks', () => {
     document.head.innerHTML = '<style>[hidden] { display: block; }</style>';
@@ -393,5 +393,212 @@ describe('rendered versus inert price visibility', () => {
   test('does not infer an external stylesheet rule from a class name during replay', () => {
     const root = new DOMParser().parseFromString(`<head>${metadata}<link rel="stylesheet" href="https://external.invalid/style.css"></head><body>${body}</body>`, 'text/html');
     expect(extractMeasuresForReplay(root, { product: 'Lampe Atelier', price: '18.90 EUR' })).toEqual({});
+  });
+});
+
+describe('complete delivery and return statements (synthetic DOMs)', () => {
+  const page = (body: string, outside = '') => `<html><head>${ld(product)}</head><body>${outside}<section><h1>Casque test</h1><p>49,90 €</p>${body}<button>Ajouter au panier</button></section></body></html>`;
+  const capture = (html: string) => {
+    const root = new DOMParser().parseFromString(html, 'text/html');
+    return extractMeasures(root, root.querySelector('button')!);
+  };
+  test.each([
+    'Livraison offerte dès 60 € en France métropolitaine',
+    'Livraison offerte en France dès 40 € avec Mondial Relay.',
+    'Frais de port offerts à partir de 79€ d’achat (hors pros et commandes spécifiques réalisées sur-mesure hors du eshop).',
+    'Livraison gratuite dès 50 € sauf produits volumineux',
+  ])('keeps the complete shipping statement: %s', shippingOffer => {
+    const html = page(`<p>${shippingOffer}</p>`);
+    expect(capture(html)).toMatchObject({ price: '49.90 EUR', shippingOffer });
+    expect(capture(html)).not.toHaveProperty('fees');
+    expect(extractMeasuresForReplay(new DOMParser().parseFromString(html, 'text/html'), capture(html))).toEqual(capture(html));
+  });
+  test('keeps link text, nested blocks and line-break qualifications together', () => {
+    expect(capture(page('<div><p>Livraison gratuite</p><p>dès <b>60 €</b></p><p>en <a href="/conditions">France métropolitaine</a> sauf îles</p></div>')))
+      .toMatchObject({ shippingOffer: 'Livraison gratuite dès 60 € en France métropolitaine sauf îles' });
+    const result = capture(page('<p>Livraison offerte<br>dès 60 €<br>en France métropolitaine</p>'));
+    expect(result).toHaveProperty('shippingOffer', 'Livraison offerte dès 60 € en France métropolitaine');
+    expect(result).not.toHaveProperty('fees');
+  });
+  test('reads a unique explicit shop reassurance strip without borrowing product data', () => {
+    const html = page('', '<div class="reassurance"><ul><li><a href="/conditions"><img alt="icon"><p></p><span>Satisfait ou remboursé</span></a></li><li><a href="/conditions"><span>Livraison en 48h</span></a></li></ul></div>');
+    expect(capture(html)).toMatchObject({ deliveryTime: 'Livraison en 48h', returns: 'Satisfait ou remboursé', price: '49.90 EUR' });
+    expect(extractMeasuresForReplay(new DOMParser().parseFromString(html, 'text/html'), capture(html))).toEqual(capture(html));
+  });
+  test('preserves return exceptions and does not duplicate legacy terms', () => {
+    expect(capture(page('<p>Retour gratuit pendant 30 jours</p>'))).toMatchObject({ terms: 'Retour gratuit pendant 30 jours' });
+    expect(capture(page('<p>Retour gratuit pendant 30 jours</p>'))).not.toHaveProperty('returns');
+    expect(capture(page('<p>Retour gratuit pendant 30 jours sauf produits soldés</p>'))).toHaveProperty('returns', 'Retour gratuit pendant 30 jours sauf produits soldés');
+    expect(capture(page('<div><p>Retour gratuit</p><p>sauf produits soldés</p></div>'))).not.toHaveProperty('terms');
+    expect(capture(page('<p>Satisfait ou remboursé sous 30 jours hors frais de retour</p>'))).toHaveProperty('returns', 'Satisfait ou remboursé sous 30 jours hors frais de retour');
+  });
+  test('reads a labelled stock status as stock, without changing its value convention', () => {
+    expect(capture(page('<p><span>Disponibilité :</span> <span>En stock</span></p>'))).toHaveProperty('stock', 'En stock');
+  });
+  test.each([
+    '<div><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></div>',
+    '<article><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></article>',
+    '<footer><article><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></article></footer>',
+    '<header><p>Livraison en 48h pour le vendeur voisin</p></header>',
+    '<footer><div><h3>Vendeur partenaire</h3><div><p>Livraison en 48h</p><p>Satisfait ou remboursé</p></div></div></footer>',
+  ])('does not attribute an unproven global statement: %s', outside => {
+    const result = capture(page('', outside));
+    expect(result).not.toHaveProperty('deliveryTime');
+    expect(result).not.toHaveProperty('returns');
+  });
+  test('omits competing policies, including local/global disagreement and differing qualifiers', () => {
+    for (const [body, outside] of [
+      ['<p>Livraison en 48h</p><p>Livraison en 72h</p>', ''],
+      ['<p>Livraison offerte dès 40 € en Mondial Relay</p>', '<footer><p>Livraison offerte en France dès 40 € avec Mondial Relay.</p></footer>'],
+      ['<p>Satisfait ou remboursé</p>', '<footer><p>Satisfait ou remboursé sauf articles soldés</p></footer>'],
+    ]) {
+      const result = capture(page(body, outside));
+      for (const key of ['shippingOffer', 'deliveryTime', 'returns']) expect(result).not.toHaveProperty(key);
+      expect(result.price).toBe('49.90 EUR');
+    }
+  });
+  test.each([
+    '<p>Livraison gratuite*</p><p>* uniquement en retrait magasin</p>',
+    '<p>Livraison offerte dès 60 € — voir conditions</p>',
+    '<p>Livraison offerte dès 60 € ' + 'qualification '.repeat(60) + '</p>',
+    '<div contenteditable><p>Livraison offerte dès 60 €</p></div>',
+    '<p hidden>Livraison offerte dès 60 €</p>',
+  ])('does not salvage an incomplete or ineligible promise: %s', body => {
+    const result = capture(page(body));
+    expect(result).not.toHaveProperty('shippingOffer');
+    expect(result).not.toHaveProperty('fees');
+  });
+  test('does not turn thresholds, refund amounts or paid delivery into product prices', () => {
+    const result = capture(page('<p>Livraison offerte dès 60 € sinon 5 €</p><p>Remboursement de 20 € hors frais de retour de 5 €</p>'));
+    expect(result).toMatchObject({ price: '49.90 EUR', shippingOffer: 'Livraison offerte dès 60 € sinon 5 €', returns: 'Remboursement de 20 € hors frais de retour de 5 €' });
+    expect(result).not.toHaveProperty('fees');
+  });
+  test.each([
+    'Livraison offerte à Madame Dupont pour son anniversaire',
+    'Satisfait ou remboursé, message libre',
+    'Livraison pas offerte dès 60 €',
+    'Livraison offerte dès 40 € dès 60 €',
+    'Livraison offerte dès 40 € en France en Europe',
+    'Livraison offerte dès 40 € en Mondial Relay avec Colissimo',
+    'Livraison offerte dès 60 € pour Madame Dupont',
+    'Livraison en 48h pour mon anniversaire',
+    'Livraison prévue le 14 décembre chez Madame Dupont',
+    'Retour gratuit pendant 30 jours sauf exceptions',
+    'Livraison offerte dès 60 € sauf les clients indésirables',
+  ])('omits unsupported prose rather than storing it: %s', text => {
+    const result = capture(page(`<p>${text}</p>`));
+    expect(result).toEqual({ price: '49.90 EUR', product: 'Casque test', stock: 'InStock' });
+  });
+  test.each([
+    '<div><p>Livraison offerte dès 60 €</p><p>Madame Dupont fête son anniversaire</p></div>',
+    '<p>Livraison offerte dès 60 €</p><p>Uniquement pour Madame Dupont</p>',
+    '<div><p>Satisfait ou remboursé</p><p>Message libre</p></div>',
+  ])('an unknown adjacent qualification cancels the statement: %s', body => {
+    const result = capture(page(body));
+    expect(result).not.toHaveProperty('shippingOffer');
+    expect(result).not.toHaveProperty('returns');
+  });
+  test('never invents a variant identity to make policy replay possible', () => {
+    const root = new DOMParser().parseFromString(page('<p>Livraison en 48h</p>').replace('Casque test</h1>', 'Casque test bleu</h1>'), 'text/html');
+    const result = extractMeasures(root, root.querySelector('button')!);
+    expect(result).not.toHaveProperty('product');
+    expect(extractMeasuresForReplay(root, result)).toEqual({});
+  });
+  test('live CSS hides policies while inert HTML cannot infer external rules', () => {
+    const html = page('<p class="old-policy">Livraison en 72h</p><p>Livraison en 48h</p>');
+    expect(capture(html)).not.toHaveProperty('deliveryTime');
+    const inert = new DOMParser().parseFromString(html, 'text/html');
+    document.head.innerHTML = inert.head.innerHTML + '<style>.old-policy { display:none }</style>';
+    document.body.innerHTML = inert.body.innerHTML;
+    try {
+      const result = extractMeasures(document, document.querySelector('button')!);
+      expect(result).toHaveProperty('deliveryTime', 'Livraison en 48h');
+      expect(extractMeasuresForReplay(document, result)).toEqual(result);
+    } finally { document.head.innerHTML = ''; document.body.innerHTML = ''; }
+  });
+});
+
+describe('space-delimited typographic separators in a unique product identity', () => {
+  const page = (heading: string, name: string, offers: unknown = offer) => new DOMParser().parseFromString(
+    `<head>${ld({ ...product, name, offers })}</head><body><section><h1>${heading}</h1><p>49,90 €</p><button>Ajouter au panier</button></section></body>`, 'text/html');
+  test.each(['Mug – H2o', 'Mug — H2o', 'Mug - H2o'])('binds %s and preserves the original metadata spelling', heading => {
+    const root = page(heading, 'Mug - H2o');
+    const captured = extractMeasures(root, root.querySelector('button')!);
+    expect(captured).toMatchObject({ price: '49.90 EUR', product: 'Mug - H2o' });
+    expect(extractMeasuresForReplay(page('Mug — H2o', 'Mug – H2o'), captured)).toEqual(captured);
+  });
+  test.each([
+    ['Mug - Bleu', 'Mug – Rouge'], ['Mug - 250 ml', 'Mug – 350 ml'],
+    ['Mug - H2o', 'Mug – H20'], ['SKU-123', 'SKU–123'], ['SKU - 123', 'SKU – 124'],
+    ['Mug- H2o', 'Mug – H2o'], ['Mug -H2o', 'Mug – H2o'], ['MUG - H2O', 'Mug – H2o'],
+  ])('does not equate distinct variants %s / %s', (heading, name) => {
+    const root = page(heading, name);
+    expect(extractMeasures(root, root.querySelector('button')!)).not.toHaveProperty('product');
+    expect(extractMeasuresForReplay(root, { product: heading, price: '49.90 EUR' })).toEqual({});
+  });
+  test('does not lift multiple offers or products through typography equivalence', () => {
+    const root = page('Mug – H2o', 'Mug - H2o', [offer, { ...offer, sku: 'other' }]);
+    expect(extractMeasures(root, root.querySelector('button')!)).not.toHaveProperty('product');
+    expect(extractMeasuresForReplay(root, { product: 'Mug - H2o', price: '49.90 EUR' })).toEqual({});
+    root.head.innerHTML = ld([{ ...product, name: 'Mug - H2o' }, { ...product, name: 'Mug – H2o' }]);
+    expect(extractMeasures(root, root.querySelector('button')!)).not.toHaveProperty('product');
+  });
+});
+
+describe('replay of global conditions when the product price is ambiguous', () => {
+  const strip = '<div class="reassurance"><ul><li>Satisfait ou remboursé</li><li>Livraison en 48h</li></ul></div>';
+  const page = (outside = strip, h1 = 'Casque test', metadata: unknown = product) => new DOMParser().parseFromString(
+    `<head>${ld(metadata)}</head><body><section><h1>${h1}</h1><p><span>0 €</span><span>49,90 € TTC</span></p><button>Ajouter au panier</button></section>${outside}</body>`, 'text/html');
+  const original = { product: 'Casque test', price: '49.90 EUR' };
+  test('returns only the identity and explicit shop conditions, never the ambiguous price or stock', () => {
+    const root = page();
+    expect(extractMeasures(root, root.querySelector('button')!)).toEqual({});
+    expect(extractMeasuresForReplay(root, original)).toEqual({ product: 'Casque test', deliveryTime: 'Livraison en 48h', returns: 'Satisfait ou remboursé' });
+  });
+  test.each([
+    ['', 'Casque test', product],
+    [strip, 'Casque test bleu', product],
+    [strip, 'Casque test', [product, product]],
+    [strip, 'Casque test', { ...product, offers: [offer, offer] }],
+    [strip, 'Casque test', { ...product, offers: { ...offer, price: '99' } }],
+    ['<header><div><h3>Autre vendeur</h3><p>Livraison en 48h</p></div></header>', 'Casque test', product],
+    [strip + '<footer><p>Livraison en 72h</p></footer>', 'Casque test', product],
+    [strip + '<input type="password">', 'Casque test', product],
+    ['<footer><p>Livraison en 48h<span hidden> sauf produits soldés</span></p></footer>', 'Casque test', product],
+  ])('does not salvage an unproven partial replay: %#', (outside, h1, metadata) => {
+    expect(extractMeasuresForReplay(page(outside as string, h1 as string, metadata), original)).toEqual({});
+  });
+  test('CSS hiding a qualification cannot create a partial replay', () => {
+    const root = page('<footer><p>Livraison en 48h<span class="qualification"> sauf produits soldés</span></p></footer>');
+    document.head.innerHTML = root.head.innerHTML + '<style>.qualification {display:none}</style>';
+    document.body.innerHTML = root.body.innerHTML;
+    try { expect(extractMeasuresForReplay(document, original)).toEqual({}); }
+    finally { document.head.innerHTML = ''; document.body.innerHTML = ''; }
+  });
+});
+
+describe('review regression: policy wrappers never swallow existing measures', () => {
+  const capture = (body: string) => {
+    const root = parse(`<section><h1>Casque</h1>${body}<button>Commander</button></section>`);
+    return extractMeasures(root, root.querySelector('button')!);
+  };
+  test('keeps charged delivery after a delivery-time line', () => {
+    expect(capture('<p>49,90 €</p><div><p>Livraison en 48h</p><p>Frais de livraison : 4,90 €</p></div>'))
+      .toMatchObject({ price: '49.90 EUR', fees: 'Frais de livraison : 4.90 EUR' });
+  });
+  test('keeps cancellation terms after a delivery-time line', () => {
+    expect(capture('<p>49,90 €</p><div><p>Livraison en 48h</p><p>Annulation gratuite sous 14 jours</p></div>'))
+      .toMatchObject({ price: '49.90 EUR', terms: 'Annulation gratuite sous 14 jours' });
+  });
+  test('keeps the crossed price and price after an unsupported shipping badge', () => {
+    expect(capture('<div><p>Livraison offerte</p><del>79,90 €</del><p>49,90 €</p></div>'))
+      .toEqual({ price: '49.90 EUR', crossedPrice: '79.90 EUR' });
+  });
+  test('a policy wrapper does not hide a competing product price', () => {
+    expect(capture('<p>49,90 €</p><div><p>Livraison en 48h</p><p>Version Pro</p><p>99,90 €</p></div>')).toEqual({});
+  });
+  test('keeps an existing timer without salvaging a truncated policy', () => {
+    expect(capture('<p>49,90 €</p><div><p>Livraison en 48h</p><p>Offre valable encore 09:59</p></div>'))
+      .toEqual({ price: '49.90 EUR', timer: '09:59' });
   });
 });
