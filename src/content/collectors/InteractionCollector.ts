@@ -43,7 +43,6 @@ export class InteractionCollector extends EventTarget {
   private mousePosition: { x: number; y: number } = { x: 0, y: 0 };
   private lastClickTime: number = 0;
   private clickSequence: number = 0;
-  private keySequence: string = '';
   private formInteractions: Map<string, any> = new Map();
 
   constructor(messageBus?: MessageBus) {
@@ -51,7 +50,7 @@ export class InteractionCollector extends EventTarget {
     this.messageBus = messageBus || null;
     this.config = {
       clicks: true,
-      keypresses: true,
+      keypresses: false, // Retained config compatibility only; no keyboard listeners exist.
       forms: true,
       media: true,
       hover: true,
@@ -75,17 +74,10 @@ export class InteractionCollector extends EventTarget {
       document.addEventListener('dblclick', this.handleDoubleClick.bind(this), true);
     }
     
-    if (this.config.keypresses) {
-      document.addEventListener('keydown', this.handleKeyDown.bind(this), true);
-      document.addEventListener('keyup', this.handleKeyUp.bind(this), true);
-    }
-    
     if (this.config.forms) {
       document.addEventListener('submit', this.handleFormSubmit.bind(this), true);
       document.addEventListener('focus', this.handleFormFocus.bind(this), true);
       document.addEventListener('blur', this.handleFormBlur.bind(this), true);
-      document.addEventListener('change', this.handleFormChange.bind(this), true);
-      document.addEventListener('input', this.handleFormInput.bind(this), true);
     }
     
     if (this.config.media) {
@@ -191,60 +183,8 @@ export class InteractionCollector extends EventTarget {
     });
   }
 
-  private handleKeyDown(event: KeyboardEvent): void {
-    // Track key sequences
-    if (event.key.length === 1) {
-      this.keySequence += event.key;
-      if (this.keySequence.length > 20) {
-        this.keySequence = this.keySequence.slice(-20);
-      }
-    }
-
-    const isShortcut = event.ctrlKey || event.metaKey || event.altKey;
-    const isSpecialKey = ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete'].includes(event.key);
-
-    if (isShortcut || isSpecialKey) {
-      this.recordInteraction({
-        type: 'keypress',
-        timestamp: Date.now(),
-        target: this.getElementSelector(event.target as Element),
-        data: {
-          key: event.key,
-          keyCode: event.keyCode,
-          isShortcut,
-          isSpecialKey,
-          modifiers: {
-            ctrl: event.ctrlKey,
-            shift: event.shiftKey,
-            alt: event.altKey,
-            meta: event.metaKey
-          },
-          sequence: this.keySequence.slice(-5) // Last 5 characters
-        },
-        element: this.extractElementInfo(event.target as Element)
-      });
-    }
-  }
-
-  private handleKeyUp(event: KeyboardEvent): void {
-    // Handle specific key releases if needed
-    if (event.key === 'Tab') {
-      this.recordInteraction({
-        type: 'keypress',
-        timestamp: Date.now(),
-        target: this.getElementSelector(event.target as Element),
-        data: {
-          key: event.key,
-          action: 'tab_navigation'
-        },
-        element: this.extractElementInfo(event.target as Element)
-      });
-    }
-  }
-
   private handleFormSubmit(event: Event): void {
     const form = event.target as HTMLFormElement;
-    const formData = new FormData(form);
     const formInfo = this.formInteractions.get(this.getElementSelector(form)) || {};
 
     this.recordInteraction({
@@ -254,7 +194,7 @@ export class InteractionCollector extends EventTarget {
       data: {
         action: form.action,
         method: form.method,
-        fieldCount: formData.entries ? Array.from(formData.entries()).length : 0,
+        fieldCount: form.elements.length,
         interactionTime: formInfo.interactionTime || 0,
         fieldInteractions: formInfo.fieldInteractions || 0
       },
@@ -298,49 +238,6 @@ export class InteractionCollector extends EventTarget {
       if (formInfo) {
         formInfo.interactionTime = Date.now() - formInfo.startTime;
         this.formInteractions.set(formSelector, formInfo);
-      }
-    }
-  }
-
-  private handleFormChange(event: Event): void {
-    const element = event.target as HTMLElement;
-    if (this.isFormField(element)) {
-      this.recordInteraction({
-        type: 'form_focus',
-        timestamp: Date.now(),
-        target: this.getElementSelector(element),
-        data: {
-          action: 'change',
-          fieldType: (element as HTMLInputElement).type || (element.tagName || 'unknown').toLowerCase(),
-          hasValue: !!(element as HTMLInputElement).value
-        },
-        element: this.extractElementInfo(element)
-      });
-    }
-  }
-
-  private handleFormInput(event: Event): void {
-    // Debounce input events
-    const element = event.target as HTMLElement;
-    const selector = this.getElementSelector(element);
-    const lastTime = this.lastEventTimes.get(selector) || 0;
-    const now = Date.now();
-    
-    if (now - lastTime > this.config.debounceMs) {
-      this.lastEventTimes.set(selector, now);
-      
-      if (this.isFormField(element)) {
-        this.recordInteraction({
-          type: 'form_focus',
-          timestamp: now,
-          target: selector,
-          data: {
-            action: 'input',
-            fieldType: (element as HTMLInputElement).type || (element.tagName || 'unknown').toLowerCase(),
-            valueLength: (element as HTMLInputElement).value?.length || 0
-          },
-          element: this.extractElementInfo(element)
-        });
       }
     }
   }
