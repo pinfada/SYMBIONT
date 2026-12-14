@@ -393,3 +393,16 @@ test('une hausse du seuil de port offert conserve la région et le prix du produ
     await info.attach('piece-seuil-livraison', { body: receipt, contentType: 'text/plain' });
   });
 });
+
+test('retient le montant écrit seulement sur le bouton lorsque le panneau extérieur est inaccessible', async () => {
+  await inShop(async (context, worker, tab, shop) => {
+    await tab.goto(shop.origin + '/fiche/tasse');
+    await enableShop(context, worker, tab);
+    await tab.getByRole('button', { name: 'Ajouter au panier • 10,99€', exact: true }).click();
+    await expect.poll(async () => (await storedRecords(worker))[0]?.original.measures)
+      .toMatchObject({ price: '10.99 EUR', fees: 'Livraison gratuite' });
+    const popup = await openNotebook(context, worker);
+    await expect(popup.locator('#records article')).toContainText('10.99 EUR');
+    expect(shop.visits).toHaveLength(1);
+  });
+});

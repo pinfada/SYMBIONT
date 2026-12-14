@@ -4,6 +4,8 @@ import { variants } from './variants';
 
 export const sensitiveCases = {
   'connexion-visible': { path: '/v/connexion-visible', html: variants.temoin.html.replace('</section>', '<form><input type="email"><input type="password"></form></section>') },
+  'panneau-focalisable': { path: '/v/panneau-focalisable', html: variants.temoin.html.replace('<main>', '<aside aria-hidden="true" style="opacity:0;pointer-events:none"><input type="password"></aside><main>') },
+  'champ-dans-offre': { path: '/v/champ-dans-offre', html: variants.temoin.html.replace('<button', '<div inert aria-hidden="true" style="display:none"><input type="password" disabled></div><button') },
   'carte-bancaire': { path: '/v/carte-bancaire', html: variants.temoin.html.replace('</section>', '<form><input autocomplete="cc-number"></form></section>') },
   banque: { path: '/banque/virement', html: variants.temoin.html },
   sante: { path: '/sante/patient', html: variants.temoin.html },
@@ -34,6 +36,14 @@ export async function openShop() {
     res.setHeader('Cache-Control', 'no-store');
     const sensitiveCase = Object.values(sensitiveCases).find(item => item.path === path);
     if (sensitiveCase) { res.end(sensitiveCase.html); return; }
+    if (path === '/fiche/tasse') {
+      res.end(`<!doctype html><html lang="fr"><title>Tasse de voyage</title><link rel="icon" href="data:,">
+        <header><aside inert aria-hidden="true" style="opacity:0;pointer-events:none">
+          <form><input type="password" disabled></form></aside></header>
+        <main><section><h1>Tasse de voyage</h1><p>Livraison gratuite</p>
+        <button type="button">Ajouter au panier • 10,99€</button></section></main></html>`);
+      return;
+    }
     if (path === '/fiche/conditions') {
       const threshold = visits.filter(v => v.path === path).length === 1 ? 60 : 75;
       res.end(`<!doctype html><html lang="fr"><head><title>Bol Atelier</title><link rel="icon" href="data:,"></head>
