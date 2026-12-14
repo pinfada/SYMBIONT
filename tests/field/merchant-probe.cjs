@@ -7,6 +7,18 @@
  *   --sources /tmp/sources.json --out /tmp/unique-run
  * Needs an isolated X display: DISPLAY must equal FIELD_DISPLAY.
  * No extraction imports, capture messages or storage writes. Replay uses only the notebook button.
+ * Campaign protocol (freeze BEFORE choosing/searching any new merchant):
+ * --sources is a preregistration {version, archiveSha256, scriptSha256,
+ * fixtureSha256, frozenAt, goAt, selectedAt, candidates:[10], reserves:[]}.
+ * Each source has name/url/category/scale/frenchEvidence. Reserve order is fixed.
+ * --authorize-replay-sha and --authorize-plan-sha pin the owner's GO and plan.
+ * No reconnaissance visit: one document per domain, JS on, one offline click,
+ * at most one explicit notebook GET. No static fallback, retry or code change.
+ * Only initial access refusals consume the next reserve; all attempts survive.
+ * Price capture / comparable same-product fees or terms / determinate check
+ * each use denominator 10. Comparability needs human evidence review, never
+ * inferred from HTTP 200 or price alone. Report capture-only terms separately.
+ * CMS needs document evidence; otherwise unknown. Raw evidence stays in /tmp.
  */
 'use strict';
 const fs = require('node:fs/promises');
@@ -57,7 +69,7 @@ function networkDecision(state, request) {
     && (state.copy || new URL(request.url).origin === new URL(state.source).origin);
 }
 function validateSources(sources) {
-  if (!Array.isArray(sources) || sources.length !== 10) throw Error('Dix boutiques distinctes requises.');
+  if (!Array.isArray(sources) || sources.length < 10) throw Error('Dix boutiques distinctes requises, puis réserves ordonnées.');
   const hosts = new Set();
   for (const source of sources) {
     const url = new URL(source.url);
@@ -66,6 +78,41 @@ function validateSources(sources) {
     hosts.add(url.hostname.replace(/^www\./, ''));
   }
   if (hosts.size !== sources.length) throw Error('Une seule fiche par boutique.');
+}
+function validatePlan(plan, fingerprints, suivi) {
+  if (!Array.isArray(plan.candidates) || plan.candidates.length !== 10 || !Array.isArray(plan.reserves))
+    throw Error('Dix candidats et réserves ordonnées requis.');
+  for (const key of ['version', 'archiveSha256', 'scriptSha256', 'fixtureSha256'])
+    if (!fingerprints[key] || plan[key] !== fingerprints[key]) throw Error('Gel différent : ' + key);
+  const times = ['frozenAt', 'goAt', 'selectedAt'].map(key => Date.parse(plan[key]));
+  if (times.some(t => !Number.isFinite(t)) || times[0] > times[1] || times[1] > times[2] || times[2] > Date.now())
+    throw Error('Ordre requis : gel, GO propriétaire, sélection, campagne.');
+  const sources = [...plan.candidates, ...plan.reserves];
+  validateSources(sources);
+  // SUIVI also names IKEA and Decathlon without links in its historical run.
+  const excluded = new Set(['darty.com', 'fnac.com', 'leroymerlin.fr', 'ikea.com', 'decathlon.fr']);
+  for (const match of suivi.matchAll(/https?:\/\/([^/\s)]+)/g)) excluded.add(match[1].replace(/^www\./, ''));
+  for (const source of sources) {
+    const host = new URL(source.url).hostname.replace(/^www\./, '');
+    if ([...excluded].some(old => host === old || host.endsWith('.' + old) || old.endsWith('.' + host)))
+      throw Error('Ancienne boutique ou domaine exclu : ' + host);
+    if (!source.category || !source.scale || !source.frenchEvidence || source.copyDir)
+      throw Error('Catégorie, taille et preuve de boutique française requises ; aucune copie.');
+  }
+  for (const [i, source] of sources.entries()) {
+    const host = new URL(source.url).hostname.replace(/^www\./, '');
+    if (sources.slice(0, i).some(s => { const other = new URL(s.url).hostname.replace(/^www\./, '');
+      return host.endsWith('.' + other) || other.endsWith('.' + host); })) throw Error('Sous-domaines de la même boutique.');
+  }
+  if (new Set(plan.candidates.map(s => s.category)).size < 5 || new Set(plan.candidates.map(s => s.scale)).size < 2)
+    throw Error('Diversité requise : cinq catégories et deux tailles au moins.');
+  return sources;
+}
+function mayUseReserve(result) { return result.initialRefusal === true && !result.stopMerchant; }
+function cmsEvidence(html) {
+  const evidence = [...html.matchAll(/<meta\b[^>]*name=["']generator["'][^>]*>/gi)].map(m => m[0]);
+  const name = evidence.join(' ').match(/WordPress|WooCommerce|PrestaShop|Shopify|Magento|Drupal|Joomla/i)?.[0];
+  return { status: name ? 'prouvé par marqueur explicite du document' : 'inconnu', name: name || null, evidence };
 }
 function safeZipEntries(entries) {
   return entries.every(name => name && !name.startsWith('/') && !name.includes('\\') && !name.split('/').includes('..'));
@@ -197,8 +244,7 @@ async function installGate(context, source, copyDir, archiveDir, javascript = fa
 // fetch or a capture: it gates network traffic and records independent evidence.
 async function installWorkerGate(context, worker) {
   const browser = await context.browser().newBrowserCDPSession();
-  const target = (await browser.send('Target.getTargets')).targetInfos.find(t => t.type === 'service_worker' && t.url === worker.url());
-  if (!target) throw Error('Cible CDP du worker absente.');
+  const target = await waitFor(async () => (await browser.send('Target.getTargets')).targetInfos.find(t => t.type === 'service_worker' && t.url === worker.url()), 'Cible CDP du worker absente.');
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId: target.targetId });
   let sequence = 0, armed = false, consumed = false, replayUrl = null;
   const pending = new Map();
@@ -386,15 +432,57 @@ async function archiveRenderedPage(page, filename) {
     await fs.writeFile(filename, snapshot.data);
   } finally { await cdp.detach(); }
 }
-async function chooseCandidate(candidates, out, interactive) {
-  if (candidates.length === 1) return candidates[0];
-  if (!interactive) throw Error('Plusieurs boutons : sélection produit à préciser sans modifier le DOM.');
+async function closeNewsletter(page, gate, result, out) {
+  // Only an existing, unambiguous dismissal. Never hide/remove an overlay,
+  // dispatch a synthetic event, fill a field, or force an obstructed click.
+  const panels = page.locator('#bibiche-newsletter-popup,[role="dialog"],dialog').filter({ visible: true });
+  const choices = [];
+  for (let n = 0; n < await panels.count(); n++) {
+    const panel = panels.nth(n);
+    if (!/newsletter|lettre d.information/i.test(await panel.innerText()) && await panel.getAttribute('id') !== 'bibiche-newsletter-popup') continue;
+    const buttons = panel.getByRole('button', { name: /^(fermer|fermer la fenêtre|close|non merci|×)$/i }).filter({ visible: true });
+    for (let i = 0; i < await buttons.count(); i++) {
+      const control = buttons.nth(i);
+      if (await control.isEnabled() && await control.evaluate(e => e.tagName === 'BUTTON' && e.type === 'button')) choices.push({ control, panel });
+    }
+  }
+  result.newsletter = { candidates: choices.length, status: 'absente ou fermeture non démontrée', attempted: false };
+  if (!choices.length) return;
+  if (choices.length !== 1) throw Error('Fermeture newsletter ambiguë : aucun clic.');
+  assertIsolated(gate, result.isolation);
+  const { control, panel } = choices[0];
+  await page.screenshot({ path: path.join(out, 'newsletter-before.png') });
+  result.newsletter.buttonHtml = await control.evaluate(e => e.outerHTML);
+  await control.evaluate(e => {
+    globalThis.__fieldNewsletterEvents = [];
+    e.addEventListener('click', event => globalThis.__fieldNewsletterEvents.push({ trusted: event.isTrusted, at: new Date().toISOString() }), { capture: true, once: true });
+  });
+  await control.click({ trial: true, timeout: 3000 });
+  result.newsletter.attempted = true;
+  result.newsletter.clickedAt = new Date().toISOString();
+  await fs.writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
+  await control.click({ timeout: 3000, noWaitAfter: true });
+  result.newsletter.events = await page.evaluate(() => globalThis.__fieldNewsletterEvents);
+  await panel.waitFor({ state: 'hidden', timeout: 3000 });
+  if (result.newsletter.events?.length !== 1 || !result.newsletter.events[0].trusted) throw Error('Fermeture trusted non démontrée.');
+  // A blocked request can still await Chromium's requestfailed notification.
+  // Keep the original allowed-count baseline; never reopen connectivity.
+  try { await waitFor(async () => gate.audit.pending.size === 0, 'Requête encore en cours après fermeture.', 3000); }
+  catch (error) { throw stopMerchant(error.message); }
+  assertIsolated(gate, result.isolation);
+  result.newsletter.networkAfterClose = { pending: 0, allowed: gate.audit.allowed.length };
+  result.newsletter.status = 'fermée par clic naturel hors ligne';
+  await page.screenshot({ path: path.join(out, 'newsletter-after.png') });
+}
+async function chooseCandidate(candidates, out, interactive, preselected = false) {
   const choices = [];
   for (let i = 0; i < candidates.length; i++) choices.push({ index: i, label: candidates[i].label,
     context: await candidates[i].control.evaluate(e => ({ html: e.outerHTML,
       surroundingText: (e.closest('form,article,section') || e.parentElement).innerText.slice(0,2000) })) });
   const file = path.join(out, 'button-choices.json');
   await fs.writeFile(file, JSON.stringify(choices, null, 2));
+  if (candidates.length === 1 && preselected) return candidates[0];
+  if (!interactive) throw Error('Bouton principal à confirmer sur le document courant ; aucun clic automatique.');
   const terminal = require('node:readline/promises').createInterface({ input: process.stdin, output: process.stdout });
   try {
     const answer = await terminal.question(`Choisir un bouton original après lecture de ${file} (index ou skip) : `);
@@ -414,6 +502,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
   let context, gate, workerGate;
   const checkpoint = async () => fs.writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
   try {
+    if (options.javascript && source.copyDir) throw Error('Copie JS non prise en charge : fixture locale requise.');
     if (source.copyDir) {
       result.copyDir = source.copyDir;
       result.expectedResponseSha256 = source.sourceResponseSha256;
@@ -443,15 +532,23 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.httpStatus = response?.status();
     const body = response ? await response.body() : null;
     result.responseSha256 = body ? sha(body) : null;
+    result.cms = cmsEvidence(body?.toString('utf8') || '');
     if (source.copyDir && result.responseSha256 !== source.sourceResponseSha256) throw Error('Corps servi différent du document reçu : aucun clic.');
     if (body) await fs.writeFile(path.join(out, 'received.html'), body);
     result.finalUrl = page.url();
-    result.initialRefusal = result.httpStatus === 403 || result.httpStatus === 429;
+    result.initialRefusal = [401, 403, 429].includes(result.httpStatus);
     result.javascriptExecution = { disabledByCDP: !options.javascript, ...await page.evaluate(() => ({ scriptElements: document.scripts.length, loadedScripts: performance.getEntriesByType('resource').filter(e => e.initiatorType === 'script').map(e => e.name) })) };
     await checkpoint();
     result.isolation = await gate.freeze(page);
     result.receivedResources = await gate.saveResources();
     await pause(5000); // Human reading interval, while already offline.
+    const initial = await observe(page);
+    if (/captcha|verify you are human|access denied|vérifiez que vous êtes humain|just a moment|checking your browser/i.test(initial.title + '\n' + initial.visibleText.slice(0,2000))) result.initialRefusal = true;
+    if (!response?.ok() || result.initialRefusal) {
+      result.observed = initial;
+      await page.screenshot({ path: path.join(out, 'refusal.png') });
+      throw Error('Accès initial refusé ou indisponible : aucun contournement.');
+    }
     if (options.javascript && response?.ok()) {
       const decline = page.getByRole('button', { name: /^(Tout refuser|Refuser tout|Continuer sans accepter|Refuser les cookies|Je refuse)$/i }).filter({ visible: true });
       if (await decline.count() === 1 && await decline.isEnabled()) {
@@ -459,6 +556,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
         await decline.click({ timeout: 3000 });
         await pause(1200);
       }
+      await closeNewsletter(page, gate, result, out);
     }
     result.observed = await observe(page);
     await fs.writeFile(path.join(out, 'rendered-before-click.html'), await page.content());
@@ -492,7 +590,10 @@ async function runSite(source, extension, out, interactive, options = {}) {
       for (const candidate of candidates) if (await candidate.control.evaluate((e, selector) => e.matches(selector), source.selector)) selected.push(candidate);
     }
     if (!selected.length) throw Error('Sélecteur absent des boutons visibles et activés.');
-    const chosen = await chooseCandidate(selected, out, interactive);
+    const chosen = await chooseCandidate(selected, out, interactive, !!source.selector);
+    result.buttonEvidence = await chosen.control.evaluate(e => ({ html: e.outerHTML,
+      surroundingText: (e.closest('form,article,section') || e.parentElement).innerText,
+      heading: document.querySelector('h1')?.innerText }));
     try { result.permission = await enableShop(context, worker, page); }
     catch (error) { result.permission = { nativePermission: false, error: error.message }; }
     const notebook = await openNotebook(context, worker);
@@ -540,7 +641,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.clickToReadMs = Math.round(performance.now() - clickStart);
     result.status = result.ledger.records.length ? 'captured' : result.scriptActive ? 'clicked-no-record' : 'clicked-inactive';
     assertIsolated(gate, result.isolation);
-    result.missing = ['price', 'crossedPrice', 'fees', 'terms', 'stock', 'timer'].filter(k => !result.ledger.records.some(r => r.original.measures[k]));
+    result.missing = ['price', 'crossedPrice', 'fees', 'terms', 'shippingOffer', 'deliveryTime', 'returns', 'stock', 'timer'].filter(k => !result.ledger.records.some(r => r.original.measures[k]));
     result.reason = result.ledger.records.length ? 'Champs absents à examiner contre le document observé ; aucune valeur complétée par le pilote.' : 'Clic effectué ; carnet vide. Cause non établie sans analyse des exclusions et du document.';
     await checkpoint();
     if (result.ledger.records.length && options.replay) {
@@ -548,7 +649,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
     } else result.replay = { status: result.ledger.records.length ? 'Non demandé pour ce mode' : 'Rejeu impossible : aucune capture authentique.' };
   } catch (error) {
     result.error = error.message;
-    if (error.stopMerchant || gate?.audit.errors.length) {
+    if (error.stopMerchant || gate?.audit.errors.length || workerGate?.audit.errors.length) {
       result.stopMerchant = true;
       result.status = 'stopped-safety';
       if (!result.replay?.attempted) result.replay = { attempted: false, status: 'Rejeu non lancé : arrêt de sécurité de la boutique.', reason: error.message };
@@ -558,8 +659,13 @@ async function runSite(source, extension, out, interactive, options = {}) {
     if (gate) result.network = { allowed: gate.audit.allowed, blocked: gate.audit.blocked, webSockets: gate.audit.webSockets, redirects: gate.audit.redirects, errors: gate.audit.errors };
     if (gate) result.css = { loaded: gate.audit.allowed.filter(r => r.type === 'stylesheet'), missing: gate.audit.blocked.filter(r => r.type === 'stylesheet') };
     if (workerGate) result.workerNetwork = workerGate.audit;
-    if (!result.ledger?.records.length) result.replay = { status: 'Rejeu impossible : aucune capture authentique.' };
-    if (context) await context.close();
+    if (!result.ledger?.records.length && !result.replay?.attempted) result.replay = { attempted: false, status: 'Rejeu impossible : aucune capture authentique.' };
+    if (context) {
+      await context.setOffline(true);
+      await context.close();
+      result.closedAt = new Date().toISOString();
+      result.noRemainingBrowser = true;
+    }
     await fs.rm(profile, { recursive: true, force: true });
     result.elapsedMs = Math.round(performance.now() - started);
     await fs.writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
@@ -567,29 +673,36 @@ async function runSite(source, extension, out, interactive, options = {}) {
   return result;
 }
 function report(metadata) {
+  const cohort = metadata.results.filter(r => !r.replacedForInitialRefusal);
+  const conditionKeys = ['fees', 'terms', 'shippingOffer', 'deliveryTime', 'returns'];
+  const price = cohort.filter(r => r.ledger?.records.some(row => !!row.original.measures.price)).length;
+  const conditions = cohort.filter(r => r.ledger?.records.some(row => conditionKeys.some(k => !!row.original.measures[k]))).length;
+  const determinate = cohort.filter(r => ['same', 'changed'].includes(r.replay?.status)).length;
+  const metrics = `Dénominateur fixé : 10 emplacements. Prix conservé : ${price}/10. Statut final identique ou écart : ${determinate}/10. Conditions/frais au clic : ${conditions}/10 (ne prouve pas leur comparabilité). Conditions/frais comparables : à établir par lecture du même produit et du même périmètre dans les deux relevés. Refus initiaux conservés : ${metadata.results.filter(r => r.initialRefusal).length}. Emplacements terminés : ${cohort.length}/10.\n\n`;
   const cell = value => String(value ?? '—').replace(/\|/g, '\\|').replace(/\n/g, ' ');
-  const rows = metadata.results.map(r => [r.name, r.source, `${r.httpStatus ?? 'inconnu'} / ${r.status}`,
+  const rows = metadata.results.map(r => [`${r.slot ?? '—'} : ${r.name}${r.replacedForInitialRefusal ? ' (refus, réserve suivante)' : ''}`, r.source, `${r.httpStatus ?? 'inconnu'} / ${r.status}; CMS ${JSON.stringify(r.cms)}`,
     r.mode, r.label, r.scriptActive ? 'Actif (marqueur isolé)' : `Inactif ou non confirmé : ${r.permission?.error || r.error || 'cause inconnue'}`,
     r.ledger?.records.map(row => JSON.stringify(row.original.measures)).join('; ') || 'Aucune',
     JSON.stringify(r.replay || {}),
     r.missing?.join(', '), r.error || r.reason, `${r.elapsedMs} ms ; clic → lecture ${r.clickToReadMs ?? '—'} ms`,
     r.ledger?.records.map(row => row.original.hash).join('; '), r.responseSha256]);
-  return `Bilan : seules les fiches publiques et les mesures agrégées figurent ici ; copies et journaux restent dans /tmp.\n\n# Essai ponctuel — clic authentique et revérification unique\n\nArchive SHA-256 : ${metadata.archiveSha256}\n\nPilote SHA-256 : ${metadata.scriptSha256}\n\n` +
+  return `Bilan : seules les fiches publiques et les mesures agrégées figurent ici ; copies et journaux restent dans /tmp.\n\n# Essai ponctuel — clic authentique et revérification unique\n\nArchive SHA-256 : ${metadata.archiveSha256}\n\nPilote SHA-256 : ${metadata.scriptSha256}\n\n` + metrics +
     '| Boutique | Source | Chargement / résultat | Conditions / origine | Libellé | Script | Retenu via PT_LIST | Rejeu via bouton | Manquant | Raison observée ou incertaine | Temps | SHA registre | SHA réponse HTTP |\n' +
     '|---|---|---|---|---|---|---|---|---|---|---|---|---|\n' + rows.map(row => '| ' + row.map(cell).join(' | ') + ' |').join('\n') +
     '\n\nLes données de recherche ne sont pas des mesures du carnet. Absence de mesure ≠ absence sur la fiche. SHA local ≠ certification du marchand. Une seule revérification par boutique si une capture existe ; code HTTP et en-têtes indépendants dans workerNetwork.\n';
 }
 async function main() {
   const args = process.argv.slice(2);
-  if (!args.length || args.includes('--help')) { console.log('Après signal : --archive /chemin/candidat.zip --sources /tmp/sources.json --out /tmp/nouveau-run --authorize-replay-sha SHA\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp.'); return; }
+  if (!args.length || args.includes('--help')) { console.log('Après signal : --archive /chemin/candidat.zip --sources /tmp/sources.json --out /tmp/nouveau-run --authorize-replay-sha SHA --authorize-plan-sha SHA_PLAN --interactive yes\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp.'); return; }
   const options = Object.fromEntries(Array.from({ length: args.length / 2 }, (_, n) => [args[2*n], args[2*n+1]]));
   for (const key of ['--archive', '--sources', '--out']) if (!options[key]) throw Error(key + ' requis.');
   if (!process.env.FIELD_DISPLAY || process.env.FIELD_DISPLAY !== process.env.DISPLAY) throw Error('Écran isolé requis.');
   const out = path.resolve(options['--out']);
   if (!out.startsWith('/tmp/')) throw Error('Résultats uniquement sous /tmp.');
   await fs.mkdir(out, { mode: 0o700 }); // Refuse to overwrite any previous run.
-  const sources = JSON.parse(await fs.readFile(options['--sources'], 'utf8'));
-  validateSources(sources);
+  const planBytes = await fs.readFile(options['--sources']);
+  const plan = JSON.parse(planBytes);
+  if (options['--authorize-plan-sha'] !== sha(planBytes)) throw Error('Pré-enregistrement non confirmé.');
   const archive = path.resolve(options['--archive']);
   const copy = path.join(out, 'candidate.zip');
   await fs.copyFile(archive, copy);
@@ -608,34 +721,63 @@ async function main() {
   const manifests = entries.filter(n => /(^|\/)manifest\.json$/.test(n));
   if (manifests.length !== 1) throw Error('Un seul manifeste attendu.');
   const extension = path.dirname(path.join(extracted, manifests[0]));
-  const metadata = { archive, archiveSha256, scriptSha256: sha(await fs.readFile(__filename)), sources,
-    startedAt: new Date().toISOString(), captureOnly: true, copyPolicy: 'Pour les dix boutiques : document HTTP et ressources de la visite JS courante, même SHA et URL effective ; copies anciennes utilisées comme contexte uniquement.', results: [] };
-  await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
-  if (options['--authorize-replay-sha'] !== archiveSha256) throw Error('Signal ZIP final requis : --authorize-replay-sha doit être son SHA.');
-  metadata.captureOnly = false;
-  for (let n = 0; n < sources.length; n++) {
-    const source = sources[n];
-    const dir = path.join(out, String(n + 1)); await fs.mkdir(dir);
-    const jsDir = path.join(dir, 'js'); await fs.mkdir(jsDir);
-    const liveSource = { ...source }; delete liveSource.copyDir; delete liveSource.sourceResponseSha256;
-    const active = await runSite(liveSource, extension, jsDir, options['--interactive'] === 'yes', { javascript: true, replay: true });
-    metadata.results.push(active);
-    const save = async () => {
-      await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
-      await fs.writeFile(path.join(out, 'report.md'), report(metadata));
-    };
-    await save();
-    if (mayRunStatic(active)) {
-      const staticDir = path.join(dir, 'no-js'); await fs.mkdir(staticDir);
-      const staticSource = currentCopySource(source, active, jsDir);
-      const passive = await runSite(staticSource, extension, staticDir, options['--interactive'] === 'yes', { replay: !active.replay?.attempted });
-      metadata.results.push(passive);
-    } else metadata.results.push({ name: source.name, source: source.url, mode: 'Sans JS', status: 'skipped', reason: active.stopMerchant ? 'Incident de sécurité : boutique arrêtée, aucune passe de secours.' : 'Refus ou document initial indisponible : aucune seconde visite ni autre mode.', replay: { status: 'Rejeu impossible' } });
-    await save();
-    console.log(JSON.stringify({ site: source.name, status: active.status, replay: active.replay?.status, error: active.error }));
-    if (n + 1 < sources.length) await pause(15000);
+  const fingerprints = { archiveSha256, scriptSha256: sha(await fs.readFile(__filename)),
+    fixtureSha256: sha(await fs.readFile(path.join(__dirname, 'merchant-probe-fixture.cjs'))),
+    version: JSON.parse(await fs.readFile(path.join(extension, 'manifest.json'), 'utf8')).version };
+  const suivi = await fs.readFile(path.join(__dirname, '../../docs/mission-parole-tenue/SUIVI.md'), 'utf8');
+  validatePlan(plan, fingerprints, suivi);
+  if (options['--authorize-replay-sha'] !== archiveSha256) throw Error('GO ZIP final requis.');
+  const root = path.join(__dirname, '../..');
+  const driverFiles = ['tests/field/merchant-probe.cjs', 'tests/field/merchant-probe-fixture.cjs'];
+  execFileSync('git', ['diff', '--exit-code', 'HEAD', '--', ...driverFiles], { cwd: root });
+  const pilotCommit = execFileSync('git', ['log', '-1', '--format=%H', '--', ...driverFiles], { cwd: root, encoding: 'utf8' }).trim();
+  const frozenFiles = Object.fromEntries(await Promise.all(entries.filter(e => !e.endsWith('/')).map(async file =>
+    [file, sha(await fs.readFile(path.join(extracted, file)))])));
+  async function assertFrozen() {
+    if (sha(await fs.readFile(__filename)) !== fingerprints.scriptSha256
+      || sha(await fs.readFile(path.join(__dirname, 'merchant-probe-fixture.cjs'))) !== fingerprints.fixtureSha256)
+      throw Error('Pilote modifié après gel : campagne arrêtée.');
+    for (const [file, hash] of Object.entries(frozenFiles))
+      if (sha(await fs.readFile(path.join(extracted, file))) !== hash) throw Error('Produit modifié après gel.');
   }
+  const metadata = { archive, ...fingerprints, pilotCommit, preregistrationSha256: sha(planBytes),
+    plan, startedAt: new Date().toISOString(), captureOnly: false, results: [], attempts: [],
+    protocol: 'Une passe JS par domaine ; réserves uniquement après refus initial ; aucun retry ni correction.' };
+  await fs.writeFile(path.join(out, 'preregistration.json'), planBytes, { flag: 'wx' });
+  // Durable lock across output directories; an interrupted campaign is never silently restarted.
+  await fs.writeFile('/tmp/symbiont-pt4-campaign-started.json', JSON.stringify({ out, ...fingerprints, pilotCommit }), { flag: 'wx', mode: 0o600 });
+  const save = async () => {
+    await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
+    await fs.writeFile(path.join(out, 'report.md'), report(metadata));
+  };
+  await save();
+  let reserve = 0;
+  try {
+    for (let slot = 0; slot < plan.candidates.length; slot++) {
+      let source = plan.candidates[slot];
+      while (source) {
+        await assertFrozen();
+        const attempt = { slot: slot + 1, source, startedAt: new Date().toISOString(), status: 'started' };
+        metadata.attempts.push(attempt);
+        await save(); // Persist the attempt BEFORE any merchant connection.
+        const dir = path.join(out, String(metadata.attempts.length)); await fs.mkdir(dir);
+        const active = await runSite(source, extension, dir, options['--interactive'] === 'yes', { javascript: true, replay: true });
+        active.slot = slot + 1;
+        active.evidenceDirectory = dir;
+        active.replacedForInitialRefusal = mayUseReserve(active) && reserve < plan.reserves.length;
+        metadata.results.push(active);
+        attempt.status = active.status;
+        await save();
+        console.log(JSON.stringify({ site: source.name, status: active.status, replay: active.replay?.status, error: active.error }));
+        if (active.stopMerchant) throw Error('Incident de sécurité : campagne suspendue, aucun correctif ni retry.');
+        source = active.replacedForInitialRefusal ? plan.reserves[reserve++] : null;
+        if (source || slot + 1 < plan.candidates.length) await pause(15000);
+      }
+    }
+    metadata.completedAt = new Date().toISOString();
+  } catch (error) { metadata.stopped = error.message; throw error; }
+  finally { await save(); }
   console.log(JSON.stringify({ archiveSha256, out }));
 }
-module.exports = { networkDecision, validateSources, safeZipEntries, prepareProfile, installGate, installWorkerGate, runSite, replayUrlFor, assertIsolated, mayRunStatic, safeCanonicalRedirect, currentCopySource };
+module.exports = { validatePlan, mayUseReserve, cmsEvidence, closeNewsletter, networkDecision, validateSources, safeZipEntries, prepareProfile, installGate, installWorkerGate, runSite, replayUrlFor, assertIsolated, mayRunStatic, safeCanonicalRedirect, currentCopySource };
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
