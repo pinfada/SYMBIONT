@@ -62,7 +62,7 @@ function compareCondition(key: ConditionField, before: string, after: string) {
   function parse(text: string) {
     const normalized = text.toLocaleLowerCase('fr').replace(/\s+/g, ' ').trim().replace(/[.!]$/, '').trim();
     const metric = key === 'shippingOffer' ? /(\d+(?:[.,]\d{1,2})?)\s*(?=€|eur\b)/g
-      : /(\d+(?:\s+à\s+\d+)?)\s*(?=heures?\b|h\b|jours?\b)/g;
+      : /(\d+(?:\s+à\s+\d+)?)\s*(?=heures?\b|h\b|jours?\b|semaines?\b)/g;
     const matches = [...normalized.matchAll(metric)];
     if (matches.length !== 1) return { frame: normalized, numbers: [] };
     const match = matches[0]!;
@@ -80,6 +80,12 @@ function compareCondition(key: ConditionField, before: string, after: string) {
   const adverse = shifts.length === 1 ? shifts[0]! > 0
     : key === 'deliveryTime' && shifts.length === 2 && shifts[0]! >= 0 && shifts[1]! > 0;
   return { changed, adverse };
+}
+
+function stockMeaning(value: string): string {
+  if (/^(?:en stock|in ?stock)$/i.test(value)) return 'InStock';
+  if (/^(?:rupture de stock|out ?of ?stock)$/i.test(value)) return 'OutOfStock';
+  return value;
 }
 
 function seconds(value: string | undefined): number | undefined {
@@ -140,6 +146,7 @@ export function compareMeasures(before: Measures, after: Measures, elapsedMs: nu
       else missing = true;
     } else {
       compared++;
+      if (key === 'stock' && stockMeaning(a) === stockMeaning(b)) continue;
       if (a !== b) {
         changes.push(`${key === 'stock' ? 'Stock' : 'Conditions'} : ${a} → ${b}.`);
         if (key === 'terms' && /^(?:annulation|cancellation) (?:gratuite|sans frais|free)[.!]?$/i.test(a)

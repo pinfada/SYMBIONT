@@ -177,3 +177,10 @@ test('compares dated delivery wording within one mode and does not infer a deliv
   expect(compareMeasures({ product: 'A', returns: 'Remboursement sous 30 jours' }, { product: 'A', returns: 'Remboursement sous 14 jours' }, 0)).toMatchObject({ status: 'changed', unkept: false });
   expect(compareMeasures({ product: 'A', returns: 'Satisfait ou remboursé' }, { product: 'A' }, 0)).toMatchObject({ status: 'unknown', unkept: false });
 });
+
+test('reading an equivalent Schema.org stock label does not create a stock discrepancy', () => {
+  const compare = (a: string, b: string) => compareMeasures({ product: 'A', stock: a }, { product: 'A', stock: b }, 0);
+  expect(compare('En stock', 'InStock').status).toBe('same');
+  expect(compare('OutOfStock', 'Rupture de stock').status).toBe('same');
+  expect(compare('Plus que 2 articles en stock', 'InStock').status).toBe('changed');
+});

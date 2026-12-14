@@ -305,9 +305,10 @@ for (const name of Object.keys(variantCases) as (keyof typeof variantCases)[]) {
       expect.soft(receipt.split(/\r?\n/).filter(line => line.startsWith('Source : '))).toEqual(['Source : ' + cleanUrl]);
       if (name === 'utm') {
         expect(tab.url()).toBe(cleanUrl + '?utm_source=newsletter');
-        await expect(popup.locator('#records article .source')).toHaveText('Source : ' + cleanUrl);
+        const notebookSource = popup.locator('#records article > p.source').filter({ hasText: /^Source : / });
+        await expect(notebookSource).toHaveText('Source : ' + cleanUrl);
         await info.attach('preuve-adresses', { contentType: 'application/json', body: JSON.stringify({
-          visite: tab.url(), carnet: record.url, affiche: await popup.locator('#records article .source').innerText(),
+          visite: tab.url(), carnet: record.url, affiche: await notebookSource.innerText(),
           sourceExportee: receipt.split(/\r?\n/).find(line => line.startsWith('Source : ')),
           rejeu: replay[0].method + ' ' + replay[0].path,
         }, null, 2) });
