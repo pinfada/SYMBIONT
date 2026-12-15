@@ -61,4 +61,3 @@ export async function openNotebook(context: BrowserContext, worker: Worker) {
   await popup.waitForLoadState();
   return popup;
 }
-
