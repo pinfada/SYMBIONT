@@ -1,6 +1,6 @@
 # La parole tenue · plan de terrain du 14 décembre 2026
 
-[Version 1.0.4 · mesure sur dix nouvelles boutiques](#mesure-unique-sur-dix-nouvelles-boutiques) · [Version 1.0.3 · première série de dix](#dernière-passe--conditions-et-revérification)
+[Version 1.0.5 · décision du 15 décembre](#version-105--mesure-du-15-décembre) · [Version 1.0.4 · mesure sur dix nouvelles boutiques](#mesure-unique-sur-dix-nouvelles-boutiques) · [Version 1.0.3 · première série de dix](#dernière-passe--conditions-et-revérification)
 
 
 **Décision à prendre après deux semaines.** Le propriétaire et deux volontaires obtiennent-ils chacun au moins une pièce utile en quinze jours ? L’essai porte sur la mémoire des engagements. L’hôte choisit chaque boutique et chaque revérification.
@@ -245,3 +245,9 @@ Le propriétaire confirme l’exception de panneau du commit `7f72f4e`. Terre vi
 Avant le choix du nouvel échantillon, nous reproduisons sur copies locales l’identité manquante chez Weiss, les omissions chez Sainte Marthe et Le Beau Thé, ainsi que l’icône du bouton Bioviva. Une piste distincte corrige le traitement des bandeaux et variantes par le pilote. Chaque cause a au plus deux cycles de correction. La preuve attendue est un clic Chromium sur la copie avec le script du paquet, et une relecture de la même offre pour Weiss. Les erreurs de pilotage et les indisponibilités sont consignées séparément des captures vides après clic attesté.
 
 La mesure utilise le même dénominateur de dix boutiques, un seul passage et au plus un GET de revérification par boutique. La liste et les réserves sont enregistrées après gel du ZIP. Un produit indisponible peut céder sa place à une réserve selon la règle fixée avant visite ; tous les essais restent consignés. La décision exige simultanément cinq prix au clic, trois comparaisons de frais ou conditions pour le même produit, et deux constats déterminés. Le produit reste figé après le début du choix.
+
+### Version 1.0.5 · mesure du 15 décembre
+
+**Diagnostic avant correction sur les copies 1.0.4.** Chez Weiss, les descriptions JSON-LD répètent la tablette Ébène, le SKU public 1123709, l’offre à 5,90 € et son URL. Des avis citent aussi le produit sans porter d’offre. Le comptage brut rejette cet ensemble. Le bouton principal et le bouton fixe dans le même formulaire empêchent en outre de rattacher le formulaire au titre de la fiche. Le clic de la nuit avait retenu 5,90 € seul.
+
+À La Ferme de Sainte Marthe, l’extracteur reconnaît le bouton des radis et les métadonnées donnent 3,80 €. Sur la copie HTML, le libellé complet « Prix habituel 3,80€ » invalide le prix. Chez Bioviva, un glyphe privé dans une icône décorative précède « Ajouter au panier ». Le premier contrôle du libellé échoue avant le traitement de l’icône. Chez Le Beau Thé, le bandeau d’annonce porte « Livraison offerte dès 75€ ». Les variantes au même prix ne permettent pas d’en identifier une par son montant.
