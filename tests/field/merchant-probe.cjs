@@ -10,11 +10,14 @@
  * Campaign protocol (freeze BEFORE choosing/searching any new merchant):
  * --sources is a preregistration {version, archiveSha256, scriptSha256,
  * fixtureSha256, frozenAt, goAt, selectedAt, candidates:[10], reserves:[]}.
- * Each source has name/url/category/scale/frenchEvidence. Reserve order is fixed.
+ * Each source has name/url/category/scale/frenchEvidence/availabilityEvidence
+ * and publicWithoutLogin:true. Evidence is dated documentary evidence, not a
+ * stock guarantee. --history pins old docs AND /tmp plans, including reserves.
  * --authorize-replay-sha and --authorize-plan-sha pin the owner's GO and plan.
  * No reconnaissance visit: one document per domain, JS on, one offline click,
  * at most one explicit notebook GET. No static fallback, retry or code change.
- * Only initial access refusals consume the next reserve; all attempts survive.
+ * Only initial refusals or evidenced unavailability BEFORE commitment consume
+ * the next reserve. All attempts survive, including exhausted reserves.
  * Price capture / comparable same-product fees or terms / determinate check
  * each use denominator 10. Comparability needs human evidence review, never
  * inferred from HTTP 200 or price alone. Report capture-only terms separately.
@@ -98,6 +101,10 @@ function validatePlan(plan, fingerprints, suivi) {
       throw Error('Ancienne boutique ou domaine exclu : ' + host);
     if (!source.category || !source.scale || !source.frenchEvidence || source.copyDir)
       throw Error('Catégorie, taille et preuve de boutique française requises ; aucune copie.');
+    const evidence = source.availabilityEvidence;
+    if (!evidence?.text?.trim() || !evidence.source?.trim() || !Number.isFinite(Date.parse(evidence.observedAt))
+      || Date.parse(evidence.observedAt) > times[2] || evidence.advertisedInStock !== true || source.publicWithoutLogin !== true)
+      throw Error('Indice daté de disponibilité avant sélection et fiche publique sans connexion requis ; stock réel incertain.');
   }
   for (const [i, source] of sources.entries()) {
     const host = new URL(source.url).hostname.replace(/^www\./, '');
@@ -108,7 +115,11 @@ function validatePlan(plan, fingerprints, suivi) {
     throw Error('Diversité requise : cinq catégories et deux tailles au moins.');
   return sources;
 }
-function mayUseReserve(result) { return result.initialRefusal === true && !result.stopMerchant; }
+function mayUseReserve(result) {
+  return !result.stopMerchant && !result.commitmentAttempted && !result.clickedAt && !result.clickEvents?.length
+    && !result.ledger?.records?.length && !result.replay?.attempted
+    && (result.initialRefusal === true || result.productUnavailable === true);
+}
 function cmsEvidence(html) {
   const evidence = [...html.matchAll(/<meta\b[^>]*name=["']generator["'][^>]*>/gi)].map(m => m[0]);
   const name = evidence.join(' ').match(/WordPress|WooCommerce|PrestaShop|Shopify|Magento|Drupal|Joomla/i)?.[0];
@@ -432,6 +443,146 @@ async function archiveRenderedPage(page, filename) {
     await fs.writeFile(filename, snapshot.data);
   } finally { await cdp.detach(); }
 }
+
+// Preparation uses ordinary public controls only, while offline and BEFORE
+// extension permission. No keystroke listener, fill, private value, forced
+// click, DOM hiding, merchant API or alternate navigation.
+async function preparationAction(page, control, action, gate, result, out, actions, option) {
+  assertIsolated(gate, result.isolation);
+  const url = page.url();
+  const entry = { action, at: new Date().toISOString(), method: option ? 'selectOption' : 'click',
+    label: option?.label || await control.evaluate(e => (e.innerText || e.getAttribute('aria-label') || '').trim()),
+    html: await control.evaluate(e => e.outerHTML), attempted: false };
+  actions.push(entry);
+  await control.evaluate(e => {
+    globalThis.__fieldPreparationEvents = [];
+    for (const type of ['click', 'change']) e.addEventListener(type, event => {
+      globalThis.__fieldPreparationEvents.push({ type, trusted: event.isTrusted, at: new Date().toISOString() });
+      if (e.tagName === 'A') event.preventDefault(); // Dismissal link cannot navigate.
+    }, { capture: true, once: true });
+  });
+  if (!option) await control.click({ trial: true, timeout: 3000 });
+  entry.attempted = true;
+  await fs.writeFile(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
+  if (option) await control.selectOption({ index: option.index }, { timeout: 3000 });
+  else await control.click({ timeout: 3000, noWaitAfter: true });
+  entry.events = await page.evaluate(() => globalThis.__fieldPreparationEvents);
+  if (!option && !entry.events?.some(e => e.type === 'click' && e.trusted)) throw Error('Préparation : clic trusted non démontré.');
+  // selectOption is the native-select automation API; its change event is
+  // synthetic. Record that fact, never claim a trusted click for a select.
+  try { await waitFor(async () => gate.audit.pending.size === 0, 'Requête en cours après préparation.', 3000); }
+  catch (error) { throw stopMerchant(error.message); }
+  assertIsolated(gate, result.isolation);
+  if (page.url() !== url) throw stopMerchant('Navigation pendant préparation : arrêt sans reprise.');
+}
+
+async function dismissCookies(page, gate, result, out) {
+  const known = page.locator('#CybotCookiebotDialog,#axeptio_overlay,.cookie-alert-extended').filter({ visible: true });
+  const panels = await known.count() ? known : page.locator('[role="dialog"],dialog').filter({ visible: true }).filter({ hasText: /cookies|consentement/i });
+  const audit = result.cookieConsent = { status: 'absent', actions: [] };
+  if (!await panels.count()) return;
+  audit.status = 'blocked';
+  if (await panels.count() !== 1) throw Error('Bandeaux cookies ambigus : aucun clic.');
+  const panel = panels.first();
+  await page.screenshot({ path: path.join(out, 'cookies-before.png') });
+  const controls = panel.locator('button,a[href],[role="button"]').filter({ visible: true });
+  async function matching(pattern) {
+    const matches = [];
+    for (let n = 0; n < await controls.count(); n++) {
+      const control = controls.nth(n);
+      const labels = await control.evaluate(e => [e.innerText.trim(), e.getAttribute('aria-label') || '']);
+      if (await control.isEnabled() && labels.some(label => pattern.test(label))) matches.push(control);
+    }
+    if (matches.length > 1) throw Error('Action cookies ambiguë : aucun clic.');
+    return matches[0];
+  }
+  const refuse = /^(?:tout refuser|refuser tout|continuer sans accepter|refuser les cookies|je refuse|refuser)(?:\s*[-–—:].*)?$/i;
+  const close = /^(?:fermer le widget sans consentement|fermer sans accepter|fermer|close|×)$/i;
+  const configure = /^(?:je choisis(?: les cookies à configurer)?|paramètres des cookies|gérer (?:mes cookies|mes préférences)|personnaliser|préférences)(?:\s*[-–—:].*)?$/i;
+  let dismiss = await matching(refuse);
+  if (!dismiss) dismiss = await matching(close);
+  if (dismiss) await preparationAction(page, dismiss, 'refuse-or-close', gate, result, out, audit.actions);
+  else {
+    const preferences = await matching(configure);
+    if (!preferences) throw Error('Cookies : refus/fermeture/préférences absents ; aucun accord global.');
+    await preparationAction(page, preferences, 'preferences', gate, result, out, audit.actions);
+    dismiss = await matching(refuse);
+    if (dismiss) await preparationAction(page, dismiss, 'refuse', gate, result, out, audit.actions);
+    else {
+      const toggles = panel.locator('input[type="checkbox"],[role="switch"],[role="checkbox"]');
+      const count = await toggles.count();
+      if (!count || count > 16) throw Error('Préférences non vérifiables : aucun enregistrement.');
+      for (let n = 0; n < count; n++) {
+        const toggle = toggles.nth(n);
+        const required = await toggle.evaluate(e => /nécessaires?|essentiels?|obligatoires?|necessary|essential/i.test(e.closest('label')?.innerText || e.getAttribute('aria-label') || ''));
+        if (required) continue;
+        const checked = await toggle.isChecked(); // Boolean preference only; no input value.
+        if (checked && (!await toggle.isEnabled() || !await toggle.isVisible())) throw Error('Préférence facultative activée mais non actionnable : aucun enregistrement.');
+        if (checked) await preparationAction(page, toggle, 'disable-optional-cookie', gate, result, out, audit.actions);
+        if (await toggle.isChecked()) throw Error('Cookie facultatif encore activé : aucun enregistrement.');
+      }
+      const save = await matching(/^(?:(?:enregistrer|sauvegarder|valider) (?:mes |les )?(?:choix|préférences)|autoriser la sélection)$/i);
+      if (!save) throw Error('Enregistrement des préférences absent : aucun accord global.');
+      await preparationAction(page, save, 'save-disabled-preferences', gate, result, out, audit.actions);
+    }
+  }
+  // Axeptio may retain its launcher after the widget closes. Accept only a
+  // vanished panel or a hidden widget with no visible website overlay.
+  await waitFor(async () => !await panel.isVisible() ||
+    (await panel.locator('.axeptio_widget').count() > 0 && !await panel.locator('.axeptio_widget').isVisible()
+      && !await panel.locator('.ax-website-overlay').isVisible()), 'Bandeau toujours présent : aucun engagement.', 3000);
+  audit.status = 'dismissed';
+  await page.screenshot({ path: path.join(out, 'cookies-after.png') });
+}
+
+async function prepareVariants(page, gate, result, out) {
+  const audit = result.variants = { status: 'none', actions: [] };
+  // Explicit product-option semantics only. Never inspect arbitrary inputs,
+  // account forms, newsletter controls, quantity or search fields.
+  const selects = page.locator('main select[name^="attribute_"],article select[name^="attribute_"],form.variations_form select[name^="attribute_"]').filter({ visible: true });
+  if (await selects.count() > 4) throw Error('Trop de variantes : préparation ambiguë.');
+  for (let n = 0; n < await selects.count(); n++) {
+    const control = selects.nth(n);
+    if (!await control.isEnabled()) throw Error('Sélection de variante désactivée.');
+    const options = await control.evaluate(e => [...e.options].map((o, index) => ({ index, label: o.label,
+      selected: o.selected, available: !!o.value && !o.disabled && !o.parentElement.disabled
+        && !/épuis|indisponible|rupture|out.of.stock|sold.out/i.test(o.label) })));
+    const chosen = options.find(o => o.selected && o.available) || options.find(o => o.available);
+    if (!chosen) { audit.status = 'no-available-option'; return; }
+    if (!chosen.selected) await preparationAction(page, control, 'public-variant', gate, result, out, audit.actions, chosen);
+  }
+  const groups = page.locator('main .js-single-variation-choice,article .js-single-variation-choice').filter({ visible: true });
+  if (await groups.count() > 4) throw Error('Groupes de variantes ambigus.');
+  for (let n = 0; n < await groups.count(); n++) {
+    const buttons = groups.nth(n).locator('button.js-variation-select[data-variation-availability-type="in-stock"]').filter({ visible: true });
+    let chosen;
+    for (let i = 0; i < await buttons.count(); i++) {
+      const button = buttons.nth(i);
+      if (await button.isEnabled() && await button.evaluate(e => !e.form || e.type === 'button')) { chosen = button; break; }
+    }
+    if (!chosen) { audit.status = 'no-available-option'; return; }
+    await preparationAction(page, chosen, 'public-variant', gate, result, out, audit.actions);
+  }
+  audit.status = audit.actions.length ? 'selected-public-option-stock-unconfirmed' : 'none-or-already-selected';
+  if (audit.actions.length) await page.screenshot({ path: path.join(out, 'variant-after.png') });
+}
+
+async function productAvailability(page) {
+  // Only visible, explicit stock markers in the main product area. Generic
+  // disabled buttons or missing prices do NOT prove a stock failure.
+  return page.evaluate(() => {
+    const heading = document.querySelector('h1');
+    const root = heading?.closest('article,main') || document.querySelector('main');
+    if (!root) return { status: 'unknown', evidence: [] };
+    const markers = [...root.querySelectorAll('.stock,.availability,.notice-availability,.product.alert.stock,[itemprop="availability"],.js-variation-dispo')]
+      .filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+        && !e.closest('.related,.upsells,.cross-sells,[data-recommendations]'))
+      .map(e => ({ text: e.innerText.trim(), class: e.className, itemprop: e.getAttribute('itemprop') }));
+    const unavailable = markers.some(e => /épuis|indisponible|rupture|out.of.stock|sold.out/i.test(e.text));
+    const available = markers.some(e => /^(?:en stock|disponible|in stock)(?:\b|\s|$)/i.test(e.text));
+    return { status: unavailable && !available ? 'unavailable' : available && !unavailable ? 'advertised-available' : 'unknown', evidence: markers };
+  });
+}
 async function closeNewsletter(page, gate, result, out) {
   // Only an existing, unambiguous dismissal. Never hide/remove an overlay,
   // dispatch a synthetic event, fill a field, or force an obstructed click.
@@ -494,7 +645,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
   const { chromium } = require('playwright');
   const started = performance.now();
   const result = { name: source.name, source: source.url, copyProvenance: source.copyDir ? 'Corps HTTP et ressources de la visite JS de cette campagne' : undefined, startedAt: new Date().toISOString(),
-    javascript: !!options.javascript,
+    javascript: !!options.javascript, extensionAssessment: 'not-tested', commitmentAttempted: false,
     mode: options.javascript ? 'HTTPS original ; JavaScript actif et ressources ordinaires GET, tous domaines ; POST, WebSocket, service workers marchands et routes de commande bloqués ; hors ligne avant clic.' : source.copyDir ? 'Contre-épreuve locale : corps HTTP original + CSS/images/polices reçus pendant la visite JS de cette campagne, servis à son URL effective par interception ; navigateur hors ligne dès le départ ; aucun nouveau contact marchand ; JS marchand désactivé.' : 'Document HTTPS original ; JS marchand désactivé ; ressources passives de même origine ; réseau hors ligne avant permission/clic ; extension isolée inchangée.',
     replay: 'Non demandé : capture au clic seulement.', status: 'not-started' };
   const profile = path.join(out, 'profile');
@@ -550,19 +701,23 @@ async function runSite(source, extension, out, interactive, options = {}) {
       throw Error('Accès initial refusé ou indisponible : aucun contournement.');
     }
     if (options.javascript && response?.ok()) {
-      const decline = page.getByRole('button', { name: /^(Tout refuser|Refuser tout|Continuer sans accepter|Refuser les cookies|Je refuse)$/i }).filter({ visible: true });
-      if (await decline.count() === 1 && await decline.isEnabled()) {
-        result.cookieConsent = { action: 'refus par bouton existant, hors ligne', label: await decline.innerText() };
-        await decline.click({ timeout: 3000 });
-        await pause(1200);
-      }
+      await page.evaluate(() => document.addEventListener('submit', event => event.preventDefault(), { capture: true }));
+      await dismissCookies(page, gate, result, out);
       await closeNewsletter(page, gate, result, out);
+      await prepareVariants(page, gate, result, out);
     }
     result.observed = await observe(page);
     await fs.writeFile(path.join(out, 'rendered-before-click.html'), await page.content());
     await fs.writeFile(path.join(out, 'observed-before-click.json'), JSON.stringify(result.observed, null, 2));
     await archiveRenderedPage(page, path.join(out, 'loaded.mhtml'));
     await page.screenshot({ path: path.join(out, 'loaded.png') });
+    result.availability = await productAvailability(page);
+    if (result.availability.status === 'unavailable') {
+      result.productUnavailable = true;
+      result.status = 'product-unavailable';
+      result.reason = 'Indisponibilité publique avant engagement ; extension non testée, réserve suivante autorisée.';
+      return result;
+    }
     if (!response?.ok()) throw Error('Chargement HTTP ' + result.httpStatus + ' : aucun contournement.');
     if (/captcha|verify you are human|access denied|vérifiez que vous êtes humain|just a moment|checking your browser/i.test(result.observed.title + '\n' + result.observed.visibleText.slice(0,2000))) {
       result.initialRefusal = true; throw Error('Barrière visible : aucun contournement.');
@@ -577,10 +732,15 @@ async function runSite(source, extension, out, interactive, options = {}) {
       const label = await control.evaluate(e => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim());
       // Icons and price suffixes are kept in the original label. This chooser
       // intentionally does not duplicate the archive's commitment classifier.
-      if (/\b(ajouter (?:au |à mon )panier|acheter|commander|réserver)\b/i.test(label) && await control.isEnabled()) candidates.push({ control, label });
+      if (/\bajouter (?:au |à mon )panier\b/i.test(label) && !/acheter|payer|commander|paiement|checkout/i.test(label)
+        && await control.isEnabled()) candidates.push({ control, label });
     }
     result.candidateLabels = candidates.map(c => c.label);
-    if (!candidates.length) throw Error('Aucun bouton marchand visible et activé correspondant ; JS désactivé peut limiter le rendu.');
+    if (!candidates.length) {
+      result.status = 'pilot-blocked';
+      result.reason = 'Aucun ajout au panier visible et activé ; achat, commande et paiement interdits. Disponibilité non démontrée : pas de réserve.';
+      return result;
+    }
     // When multiple recommendations exist, operator supplies a source-specific CSS
     // selector after inspection, still limited to an original matching control.
     const selected = source.selector ? [] : candidates;
@@ -621,7 +781,6 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.buttonHtmlSha256 = sha(await button.evaluate(e => e.outerHTML));
     assertIsolated(gate, result.isolation);
     result.capturePageUrl = page.url();
-    result.clickedAt = new Date().toISOString();
     const clickStart = performance.now();
     if (!result.scriptActive) throw Error('Script de capture non actif : aucun clic.');
     const merchantTabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url)?.id, page.url());
@@ -632,6 +791,9 @@ async function runSite(source, extension, out, interactive, options = {}) {
         event.preventDefault(); // No submission/navigation; no DOM or measurement changes.
       }, { capture: true });
     } }), merchantTabId);
+    result.commitmentAttempted = true;
+    result.clickedAt = new Date().toISOString();
+    await checkpoint();
     await button.click({ timeout: 3000, noWaitAfter: true });
     result.clickEvents = await worker.evaluate(async tabId => (await chrome.scripting.executeScript({ target: { tabId }, func: () => globalThis.__fieldProbeClicks }))[0]?.result, merchantTabId);
     if (!result.clickEvents?.some(event => event.trusted)) throw Error('Clic trusted non démontré.');
@@ -640,6 +802,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
     result.ledger = await listRecords(notebook);
     result.clickToReadMs = Math.round(performance.now() - clickStart);
     result.status = result.ledger.records.length ? 'captured' : result.scriptActive ? 'clicked-no-record' : 'clicked-inactive';
+    result.extensionAssessment = result.ledger.records.length ? 'captured' : 'empty-after-attested-click';
     assertIsolated(gate, result.isolation);
     result.missing = ['price', 'crossedPrice', 'fees', 'terms', 'shippingOffer', 'deliveryTime', 'returns', 'stock', 'timer'].filter(k => !result.ledger.records.some(r => r.original.measures[k]));
     result.reason = result.ledger.records.length ? 'Champs absents à examiner contre le document observé ; aucune valeur complétée par le pilote.' : 'Clic effectué ; carnet vide. Cause non établie sans analyse des exclusions et du document.';
@@ -654,7 +817,7 @@ async function runSite(source, extension, out, interactive, options = {}) {
       result.status = 'stopped-safety';
       if (!result.replay?.attempted) result.replay = { attempted: false, status: 'Rejeu non lancé : arrêt de sécurité de la boutique.', reason: error.message };
     }
-    if (result.status === 'not-started') result.status = 'blocked-or-unavailable';
+    if (result.status === 'not-started') result.status = result.initialRefusal ? 'initial-refusal' : 'pilot-blocked';
   } finally {
     if (gate) result.network = { allowed: gate.audit.allowed, blocked: gate.audit.blocked, webSockets: gate.audit.webSockets, redirects: gate.audit.redirects, errors: gate.audit.errors };
     if (gate) result.css = { loaded: gate.audit.allowed.filter(r => r.type === 'stylesheet'), missing: gate.audit.blocked.filter(r => r.type === 'stylesheet') };
@@ -673,14 +836,14 @@ async function runSite(source, extension, out, interactive, options = {}) {
   return result;
 }
 function report(metadata) {
-  const cohort = metadata.results.filter(r => !r.replacedForInitialRefusal);
+  const cohort = metadata.results.filter(r => !r.replacedByReserve);
   const conditionKeys = ['fees', 'terms', 'shippingOffer', 'deliveryTime', 'returns'];
   const price = cohort.filter(r => r.ledger?.records.some(row => !!row.original.measures.price)).length;
   const conditions = cohort.filter(r => r.ledger?.records.some(row => conditionKeys.some(k => !!row.original.measures[k]))).length;
   const determinate = cohort.filter(r => ['same', 'changed'].includes(r.replay?.status)).length;
-  const metrics = `Dénominateur fixé : 10 emplacements. Prix conservé : ${price}/10. Statut final identique ou écart : ${determinate}/10. Conditions/frais au clic : ${conditions}/10 (ne prouve pas leur comparabilité). Conditions/frais comparables : à établir par lecture du même produit et du même périmètre dans les deux relevés. Refus initiaux conservés : ${metadata.results.filter(r => r.initialRefusal).length}. Emplacements terminés : ${cohort.length}/10.\n\n`;
+  const metrics = `Dénominateur fixé : 10 emplacements. Prix conservé : ${price}/10. Statut final identique ou écart : ${determinate}/10. Conditions/frais au clic : ${conditions}/10 (ne prouve pas leur comparabilité). Conditions/frais comparables : à établir par lecture du même produit et du même périmètre dans les deux relevés. Refus initiaux conservés : ${metadata.results.filter(r => r.initialRefusal).length}. Indisponibilités produit (extension non testée) : ${metadata.results.filter(r => r.productUnavailable).length}. Emplacements terminés : ${cohort.length}/10. Toutes les tentatives : ${metadata.attempts.length}, dont ${metadata.attempts.filter(a => a.status === 'started').length} commencée(s) sans résultat final (voir run.json).\n\n`;
   const cell = value => String(value ?? '—').replace(/\|/g, '\\|').replace(/\n/g, ' ');
-  const rows = metadata.results.map(r => [`${r.slot ?? '—'} : ${r.name}${r.replacedForInitialRefusal ? ' (refus, réserve suivante)' : ''}`, r.source, `${r.httpStatus ?? 'inconnu'} / ${r.status}; CMS ${JSON.stringify(r.cms)}`,
+  const rows = metadata.results.map(r => [`${r.slot ?? '—'} : ${r.name}${r.replacedByReserve ? ' (' + r.reserveReason + ', réserve suivante)' : ''}`, r.source, `${r.httpStatus ?? 'inconnu'} / ${r.status}; extension ${r.extensionAssessment}; CMS ${JSON.stringify(r.cms)}`,
     r.mode, r.label, r.scriptActive ? 'Actif (marqueur isolé)' : `Inactif ou non confirmé : ${r.permission?.error || r.error || 'cause inconnue'}`,
     r.ledger?.records.map(row => JSON.stringify(row.original.measures)).join('; ') || 'Aucune',
     JSON.stringify(r.replay || {}),
@@ -693,9 +856,9 @@ function report(metadata) {
 }
 async function main() {
   const args = process.argv.slice(2);
-  if (!args.length || args.includes('--help')) { console.log('Après signal : --archive /chemin/candidat.zip --sources /tmp/sources.json --out /tmp/nouveau-run --authorize-replay-sha SHA --authorize-plan-sha SHA_PLAN --interactive yes\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp.'); return; }
+  if (!args.length || args.includes('--help')) { console.log('Après GO 1.0.5 : --archive /chemin/candidat.zip --sources /tmp/pt5-liste.json --history /tmp/pt5-historique.json --out /tmp/pt5-campagne --authorize-replay-sha SHA --authorize-plan-sha SHA_PLAN --interactive yes\nDISPLAY=FIELD_DISPLAY requis. Résultats exclusivement sous /tmp. Publier chemin/SHA de liste complète et heure de démarrage avant première visite.'); return; }
   const options = Object.fromEntries(Array.from({ length: args.length / 2 }, (_, n) => [args[2*n], args[2*n+1]]));
-  for (const key of ['--archive', '--sources', '--out']) if (!options[key]) throw Error(key + ' requis.');
+  for (const key of ['--archive', '--sources', '--out', '--history']) if (!options[key]) throw Error(key + ' requis.');
   if (!process.env.FIELD_DISPLAY || process.env.FIELD_DISPLAY !== process.env.DISPLAY) throw Error('Écran isolé requis.');
   const out = path.resolve(options['--out']);
   if (!out.startsWith('/tmp/')) throw Error('Résultats uniquement sous /tmp.');
@@ -725,7 +888,20 @@ async function main() {
     fixtureSha256: sha(await fs.readFile(path.join(__dirname, 'merchant-probe-fixture.cjs'))),
     version: JSON.parse(await fs.readFile(path.join(extension, 'manifest.json'), 'utf8')).version };
   const suivi = await fs.readFile(path.join(__dirname, '../../docs/mission-parole-tenue/SUIVI.md'), 'utf8');
-  validatePlan(plan, fingerprints, suivi);
+  // Frozen exclusion corpus: old docs and /tmp manifests/searches/reports,
+  // including every former candidate and reserve, even never visited ones.
+  const historyBytes = await fs.readFile(options['--history']);
+  if (sha(historyBytes) !== plan.historySha256) throw Error('Historique d’exclusion différent du pré-enregistrement.');
+  const history = JSON.parse(historyBytes);
+  if (!history.files?.length || !history.files.some(f => f.path.startsWith('/tmp/'))
+    || !history.files.some(f => f.path.includes('/docs/'))) throw Error('Historique docs ET /tmp requis.');
+  const historyTexts = [];
+  for (const file of history.files) {
+    const bytes = await fs.readFile(file.path);
+    if (sha(bytes) !== file.sha256) throw Error('Source historique modifiée : ' + file.path);
+    historyTexts.push(bytes.toString('utf8'));
+  }
+  validatePlan(plan, fingerprints, [suivi, ...historyTexts].join('\n'));
   if (options['--authorize-replay-sha'] !== archiveSha256) throw Error('GO ZIP final requis.');
   const root = path.join(__dirname, '../..');
   const driverFiles = ['tests/field/merchant-probe.cjs', 'tests/field/merchant-probe-fixture.cjs'];
@@ -742,10 +918,10 @@ async function main() {
   }
   const metadata = { archive, ...fingerprints, pilotCommit, preregistrationSha256: sha(planBytes),
     plan, startedAt: new Date().toISOString(), captureOnly: false, results: [], attempts: [],
-    protocol: 'Une passe JS par domaine ; réserves uniquement après refus initial ; aucun retry ni correction.' };
+    protocol: 'Une passe JS par domaine ; réserves ordonnées après refus initial ou indisponibilité prouvée avant engagement ; aucun retry ni correction. Stock annoncé, réel incertain ; aucune connexion, aucun achat.' };
   await fs.writeFile(path.join(out, 'preregistration.json'), planBytes, { flag: 'wx' });
   // Durable lock across output directories; an interrupted campaign is never silently restarted.
-  await fs.writeFile('/tmp/symbiont-pt4-campaign-started.json', JSON.stringify({ out, ...fingerprints, pilotCommit }), { flag: 'wx', mode: 0o600 });
+  await fs.writeFile('/tmp/symbiont-pt5-campaign-started.json', JSON.stringify({ out, ...fingerprints, pilotCommit }), { flag: 'wx', mode: 0o600 });
   const save = async () => {
     await fs.writeFile(path.join(out, 'run.json'), JSON.stringify(metadata, null, 2));
     await fs.writeFile(path.join(out, 'report.md'), report(metadata));
@@ -764,13 +940,15 @@ async function main() {
         const active = await runSite(source, extension, dir, options['--interactive'] === 'yes', { javascript: true, replay: true });
         active.slot = slot + 1;
         active.evidenceDirectory = dir;
-        active.replacedForInitialRefusal = mayUseReserve(active) && reserve < plan.reserves.length;
+        active.replacedByReserve = mayUseReserve(active) && reserve < plan.reserves.length;
+        active.reserveReason = mayUseReserve(active) ? active.initialRefusal ? 'initial-refusal' : 'product-unavailable' : null;
+        active.reservesExhausted = mayUseReserve(active) && reserve >= plan.reserves.length;
         metadata.results.push(active);
         attempt.status = active.status;
         await save();
         console.log(JSON.stringify({ site: source.name, status: active.status, replay: active.replay?.status, error: active.error }));
         if (active.stopMerchant) throw Error('Incident de sécurité : campagne suspendue, aucun correctif ni retry.');
-        source = active.replacedForInitialRefusal ? plan.reserves[reserve++] : null;
+        source = active.replacedByReserve ? plan.reserves[reserve++] : null;
         if (source || slot + 1 < plan.candidates.length) await pause(15000);
       }
     }
