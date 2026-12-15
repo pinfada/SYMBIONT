@@ -103,10 +103,17 @@ function commitmentLabel(text: string): boolean {
   return commitmentAmount(text) !== undefined;
 }
 
+// Discard only an explicitly decorative glyph, never hidden words or amounts.
+function controlText(element: Element): string {
+  if (element.closest(fields)) return '';
+  if (element.matches('[aria-hidden="true"]') && /^[\s\uE000-\uF8FF]*$/.test(headingText(element))) return '';
+  return Array.from(element.childNodes).map(node => node.nodeType === 3 ? node.textContent || '' : node.nodeType === 1 ? controlText(node as Element) : '').join(' ');
+}
+
 export function isCommitmentControl(element: Element): boolean {
   if (!element.matches('button,a[href],[role="button"]') || element.matches(':disabled,[aria-disabled="true"]')) return false;
   // Most links are navigation: reject their labels before any computed style.
-  if (!commitmentLabel(headingText(element))) return false;
+  if (!commitmentLabel(controlText(element))) return false;
   return !ignored(element) && commitmentLabel(textOf(element));
 }
 
@@ -124,6 +131,8 @@ function money(amount: unknown, currency: unknown): string | undefined {
 function readMoney(text: string): string[] {
   // Match the whole amount: never salvage a suffix from malformed/negative values.
   const amountText = normalize(text).replace(/(\d)\s*([.,])\s+(\d{1,2})(?=\s|€|$)/g, '$1$2$3').replace(/(\d)\s+([.,])(?=\d{1,2}(?:\s|€|$))/g, '$1$2');
+  const prefix = new RegExp(`^(€|\\$|£)\\s*(${amountPattern})(?:\\s+TTC)?$`).exec(amountText);
+  if (prefix) { const value = money(prefix[2], prefix[1]); return value ? [value] : []; }
   const match = new RegExp(`^${moneyPattern}(?:\\s+TTC)?$`, 'i').exec(amountText);
   const value = match && money(match[1], match[2]);
   return value ? [value] : [];
@@ -148,6 +157,35 @@ function availability(value: unknown): string | undefined {
 }
 
 type JsonObject = Record<string, unknown>;
+/** Repeated declarations are one offer only with independent identifiers and
+ * agreeing measurements. Name/price equality alone never identifies a variant. */
+function collapseDeclarations(products: JsonObject[], offers: JsonObject[]): void {
+  if (products.length <= 1 && offers.length <= 1) return;
+  const linked = products.filter(product => offers.includes(product.offers as JsonObject));
+  const first = linked[0], offer = first?.offers as JsonObject | undefined;
+  if (!first || !offer || typeof first.sku !== 'string' || !first.sku ||
+      typeof offer.url !== 'string' || !/^https?:\/\//.test(offer.url) ||
+      !productName(first.name) || !money(offer.price, offer.priceCurrency)) return;
+  // Subjects of reviews have no Offer. Only an otherwise matching product may
+  // be ignored; an unrelated Product or a nested/standalone Offer still poisons.
+  if (products.some(product => !linked.includes(product) &&
+      (product.offers !== undefined || product.name !== first.name || (product.sku !== undefined && product.sku !== first.sku))) ||
+      offers.some(candidate => !linked.some(product => product.offers === candidate))) return;
+  const agrees = (objects: JsonObject[], keys: string[]): boolean => keys.every(key =>
+    new Set(objects.filter(object => object[key] !== undefined).map(object => JSON.stringify(object[key]))).size <= 1);
+  if (!agrees(products, ['url', 'gtin', 'gtin13', 'mpn', 'color', 'size', 'model']) ||
+      !agrees(offers, ['sku', 'name', 'gtin', 'gtin13', 'seller', 'itemCondition', 'priceSpecification'])) return;
+  if (!linked.every(product => {
+    const candidate = product.offers as JsonObject;
+    return product.name === first.name && product.sku === first.sku && candidate.url === offer.url &&
+      money(candidate.price, candidate.priceCurrency) === money(offer.price, offer.priceCurrency) &&
+      availability(candidate.availability) === availability(offer.availability) &&
+      (candidate.sku === undefined || candidate.sku === product.sku);
+  })) return;
+  products.splice(0, products.length, first);
+  offers.splice(0, offers.length, offer);
+}
+
 function structured(root: ParentNode): { measures: Measures; ambiguous: boolean } {
   const elements = (selector: string): Element[] => [
     ...('matches' in root && (root as Element).matches(selector) ? [root as Element] : []),
@@ -156,7 +194,7 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
   const products: JsonObject[] = [], offers: JsonObject[] = [];
   let visited = 0, overflow = false;
   const visit = (value: unknown, depth = 0): void => {
-    if (!value || typeof value !== 'object') return;
+    if (overflow || !value || typeof value !== 'object') return;
     if (++visited > 2000 || depth > 20) { overflow = true; return; }
     if (Array.isArray(value)) { value.forEach(item => visit(item, depth + 1)); return; }
     const obj = value as JsonObject;
@@ -166,15 +204,22 @@ function structured(root: ParentNode): { measures: Measures; ambiguous: boolean 
     Object.values(obj).forEach(item => visit(item, depth + 1));
   };
   const scripts = Array.from(root.querySelectorAll('script[type="application/ld+json"]'));
-  if (scripts.length > 16) return { measures: {}, ambiguous: true };
+  // Bound total work, including empty scripts, instead of mistaking a set of
+  // small review declarations for several offers.
+  visited = scripts.length;
+  if (visited > 2000) return { measures: {}, ambiguous: true };
+  let characters = 0;
   for (const script of scripts) {
     if (script.closest(fields)) continue;
     const raw = script.textContent || '';
-    if (raw.length > 200000) return { measures: {}, ambiguous: true };
+    characters += raw.length;
+    if (characters > 200000) return { measures: {}, ambiguous: true };
     try { visit(JSON.parse(raw)); } catch { /* Invalid metadata is not evidence. */ }
+    if (overflow) return { measures: {}, ambiguous: true };
   }
   const microProducts = elements('[itemscope][itemtype~="https://schema.org/Product"], [itemscope][itemtype~="http://schema.org/Product"]');
   const microOffers = elements('[itemscope][itemtype~="https://schema.org/Offer"], [itemscope][itemtype~="http://schema.org/Offer"]');
+  collapseDeclarations(products, offers);
   if (overflow || products.length > 1 || offers.length > 1 || microProducts.length > 1 || microOffers.length > 1) return { measures: {}, ambiguous: true };
   const measures: Measures = {};
   const offer = offers[0];
@@ -217,13 +262,27 @@ function primaryHeading(root: ParentNode): Element | undefined {
   return headings.length === 1 && productName(textOf(headings[0]!)) ? headings[0] : undefined;
 }
 
+// Desktop/mobile submit duplicates may share one form. Different forms,
+// actions, nested offers or variant controls are not interchangeable.
+function oneAction(controls: Element[], heading?: Element): boolean {
+  if (controls.length === 1) return true;
+  const form = controls[0]?.closest('form');
+  if (!form || !heading || form.querySelector('article,[itemscope],select,input[type="radio"],input[type="checkbox"]')) return false;
+  if (Array.from(form.querySelectorAll('h1,h2,h3')).some(title => !sameProductName(productName(textOf(title)), textOf(heading)))) return false;
+  const label = normalize(textOf(controls[0]!));
+  return controls.every(control => control.closest('form') === form &&
+    control.closest('section,article,[itemscope]') === form.closest('section,article,[itemscope]') &&
+    control.matches('button:not([type]),button[type="submit"]') && !control.hasAttribute('form') &&
+    commitmentAmount(textOf(control)) === '' && normalize(textOf(control)) === label);
+}
+
 function context(button: Element, heading: Element | undefined, controls: Element[]): Element | null {
   // Expand a quantity form/actions wrapper only inside the unique primary H1's
   // container. Never cross another article/section/product boundary to reach it.
   if (heading) {
     for (let candidate = button.parentElement; candidate && !candidate.matches('body,html'); candidate = candidate.parentElement) {
       if (candidate.contains(heading)) {
-        if (controls.filter(control => candidate!.contains(control)).length === 1) return candidate;
+        if (oneAction(controls.filter(control => candidate!.contains(control)), heading)) return candidate;
         break;
       }
       if (candidate.matches('section,article,[itemscope]')) break;
@@ -247,10 +306,8 @@ function layout(root: ParentNode) {
 }
 
 function globalProduct(root: ParentNode): ReturnType<typeof structured> {
-  const head = root.querySelector('head');
-  const metadata = head ? structured(head) : undefined;
-  // Some shops put Product JSON-LD at the end of body, after head WebPage metadata.
-  return metadata && (metadata.ambiguous || metadata.measures.product) ? metadata : structured(root);
+  // Body metadata can contradict the head or introduce another variant.
+  return structured(root);
 }
 
 /** A chosen control scopes capture. Without one, ambiguous replay stays unknown. */
@@ -261,7 +318,7 @@ export function extractMeasures(root: ParentNode, selectedControl?: Element): Me
   if (!selectedControl && contexts.length > 1) return {};
   const scope = selectedControl ? controlContexts.get(selectedControl) : contexts[0];
   if (selectedControl && !scope) return {};
-  if (scope && Array.from(controlContexts.values()).filter(value => value === scope).length > 1) return {};
+  if (scope && !oneAction(controls.filter(control => controlContexts.get(control) === scope), heading)) return {};
   return extractScope(root, scope, contexts, !!selectedControl, heading);
 }
 
@@ -276,10 +333,18 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   const nonCurrent = new Set<Element>(identity && !identity.ambiguous && sameProductName(identity.measures.product, replayName!)
     ? Array.from(scope!.querySelectorAll('.product-price--old.text-decoration-line-through')) : []);
   const readText = (element: Element) => textOf(element, textCache, nonCurrent);
+  const shopOnly = (): Measures => {
+    if (!contextual || replayName) return {};
+    const policies = policyMeasures(shopStatements(root, scope!, contexts, readText));
+    // A public shipping threshold is retainable without an identified variant.
+    // It is neither charged fees nor a comparable product observation.
+    return policies.shippingOffer ? { shippingOffer: policies.shippingOffer } : {};
+  };
   const metadata = structured(contextual ? scope! : root);
   const result = { ...metadata.measures };
   if (!scope) return metadata.ambiguous ? {} : result;
   const otherContexts = contexts.filter(candidate => candidate !== scope && scope.contains(candidate));
+  const regularPrices: string[] = [], buttonPrices: string[] = [];
   const prices: string[] = [], totals: string[] = [], crossed: string[] = [], timers: string[] = [], stocks: string[] = [], terms: string[] = [], fees: string[] = [];
   let hasTotal = false, invalidPrice = false;
   const lines: string[] = [];
@@ -334,7 +399,7 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
       if (node.nodeType === 3) line += node.textContent || '';
       else if (node.nodeType === 1) {
         const child = node as Element;
-        if (child.matches('div,p,section,article,form,li,ul,ol,dl,dt,dd,table,thead,tbody,tfoot,tr,br,del,s,aside')) { flush(); walk(child, policiesBlocked); }
+        if (child.tagName.includes('-') || child.matches('h1,h2,h3,div,p,section,article,form,li,ul,ol,dl,dt,dd,table,thead,tbody,tfoot,tr,br,del,s,aside')) { flush(); walk(child, policiesBlocked); }
         else if (!child.matches('button,a,[role="button"]')) line += ' ' + readText(child);
       }
     }
@@ -344,7 +409,7 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   for (const control of Array.from(scope.querySelectorAll('button,a[href],[role="button"]')).filter(isCommitmentControl)) {
     if (otherContexts.some(other => other.contains(control))) continue;
     const amount = commitmentAmount(readText(control));
-    if (amount) prices.push(amount);
+    if (amount) { prices.push(amount); buttonPrices.push(amount); }
   }
   for (const line of lines.slice(0, 200)) {
     if (line.length > 500 || personal.test(fold(line))) continue;
@@ -367,20 +432,32 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
     if (fee) fees.push(`${fee[1]} : ${money(fee[2], fee[3])}`);
     else if (/^(?:sans frais|livraison gratuite|free shipping|aucun frais)[.!]?$/i.test(line)) fees.push(line);
     else if (!timer && !stock && !/^(?:annulation|cancellation|retours?|remboursement|satisfait|frais|port|livraison|shipping|delivery|sous-total)\b/i.test(line)) {
-      const priceText = line.replace(/^prix(?: TTC| de vente)?\s*:?\s*/i, '').replace(/^[^—–]+ [—–] /, '');
+      const priceText = line.replace(/^prix(?: TTC| de vente| habituel| promotionnel)?\s*:?\s*/i, '').replace(/^[^—–]+ [—–] /, '');
       const amounts = readMoney(priceText);
       const competing = Array.from(line.matchAll(new RegExp(moneyPattern, 'gi'))).length > 1;
-      if (competing || (!amounts.length && (/^prix\b/i.test(line) || (/^[-+\d]/.test(line) && /€|\$|£|\b(?:EUR|USD|GBP|CHF|CAD|AUD|JPY)\b/i.test(line))))) invalidPrice = true;
-      prices.push(...amounts);
+      if (competing || (!amounts.length && (/^prix\b/i.test(line) || (/^[-+\d€$£]/.test(line) && /€|\$|£|\b(?:EUR|USD|GBP|CHF|CAD|AUD|JPY)\b/i.test(line))))) invalidPrice = true;
+      if (/^prix habituel\b/i.test(line)) regularPrices.push(...amounts);
+      else prices.push(...amounts);
+    }
+  }
+  if (regularPrices.length) {
+    const global = heading && scope.contains(heading) ? globalProduct(root) : undefined;
+    const current = global && !global.ambiguous && sameProductName(global.measures.product, readText(heading!))
+      ? global.measures.price : undefined;
+    // "Prix habituel" may be an old price during a sale. Its label alone never
+    // establishes a current amount, even when it is the only number in view.
+    for (const regular of regularPrices) {
+      if (regular === unique(buttonPrices) || regular === current || (metadata.measures.product && regular === metadata.measures.price)) prices.push(regular);
+      else invalidPrice = true;
     }
   }
   // Cart totals describe the basket, never one Product's name or stock metadata.
   if (hasTotal) {
     for (const key of Object.keys(result)) delete result[key as keyof Measures];
     crossed.length = 0; stocks.length = 0;
-  } else if (metadata.ambiguous) return {};
+  } else if (metadata.ambiguous) return shopOnly();
   else if (invalidPrice || new Set(prices).size > 1) {
-    return replayName ? replayGlobalConditions(root, scope, contexts, heading, replayName, readText) : {};
+    return replayName ? replayGlobalConditions(root, scope, contexts, heading, replayName, readText) : shopOnly();
   }
   for (const [key, values] of Object.entries({ crossedPrice: crossed, timer: timers, stock: stocks, terms, fees })) {
     const value = unique(values);
@@ -401,13 +478,23 @@ function extractScope(root: ParentNode, scope: Element | null | undefined, conte
   if (price && !result.price) result.price = price;
   if (result.price) {
     statements.push(...shopStatements(root, scope, contexts, readText));
-    const shipping = statements.filter(line => statementKey(line) === 'shippingOffer' && !personal.test(fold(line)));
-    if (new Set(shipping).size > 1) result.shippingConflict = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
-    for (const key of ['shippingOffer', 'deliveryTime', 'returns'] as const) {
-      const values = statements.filter(line => statementFamily(line) === key);
-      const value = values.every(line => !personal.test(fold(line)) && statementKey(line) === key) ? unique(values) : undefined;
-      if (value && value !== result.terms && value !== result.fees) result[key] = value;
+    const policies = policyMeasures(statements);
+    for (const [key, value] of Object.entries(policies)) {
+      if (value !== result.terms && value !== result.fees) result[key as keyof Measures] = value;
     }
+  } else Object.assign(result, shopOnly());
+  return result;
+}
+
+
+function policyMeasures(statements: string[]): Measures {
+  const result: Measures = {};
+  const shipping = statements.filter(line => statementKey(line) === 'shippingOffer' && !personal.test(fold(line)));
+  if (new Set(shipping).size > 1) result.shippingConflict = 'Deux mentions de port diffèrent sur leurs conditions ; aucun tarif retenu.';
+  for (const key of ['shippingOffer', 'deliveryTime', 'returns'] as const) {
+    const values = statements.filter(line => statementFamily(line) === key);
+    const value = values.every(line => !personal.test(fold(line)) && statementKey(line) === key) ? unique(values) : undefined;
+    if (value) result[key] = value;
   }
   return result;
 }
@@ -453,7 +540,9 @@ export function extractMeasuresForReplay(root: ParentNode, original: Measures): 
   }
   const matches: Measures[] = [];
   for (const scope of contexts) {
-    if (Array.from(controlContexts.values()).filter(value => value === scope).length !== 1) continue;
+    // Never substitute a same-named recommendation for the primary product.
+    if (heading && sameProductName(productName(textOf(heading)), name) && !scope.contains(heading)) continue;
+    if (!oneAction(controls.filter(control => controlContexts.get(control) === scope), heading)) continue;
     const measures = extractScope(root, scope, contexts, true, heading, name);
     if (sameProductName(measures.product, name) && Object.keys(measures).some(key => key !== 'product' && key !== 'shippingConflict')) matches.push({ ...measures, product: name });
   }

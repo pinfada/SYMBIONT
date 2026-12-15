@@ -62,7 +62,7 @@ export function unknownFollowing(element: Element, read: (element: Element) => s
 // Only explicit shop-wide landmarks/reassurance strips. Arbitrary nearby prose,
 // product descriptions, recommendation cards and third-party offers are not global.
 const landmark = 'header,footer,[role="banner"]';
-const reassurance = '.reassurance,.woocommerce-store-notice,.page-bottom .jy_reassurance_default';
+const reassurance = '.reassurance,.woocommerce-store-notice,.page-bottom .jy_reassurance_default,.announcement-bar';
 const shopStrip = landmark + ',' + reassurance;
 const productBoundary = 'article,form,main,aside,[itemscope][itemtype*="Product"]';
 
