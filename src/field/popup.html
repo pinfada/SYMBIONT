@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>SYMBIONT · La parole tenue</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <main id="parole-tenue">
+    <header><p class="eyebrow">SYMBIONT · Carnet local</p><h1>La parole tenue</h1><p>Garder ce qui vous était promis. Constater ce qui a changé.</p></header>
+    <details class="welcome" open>
+      <summary>Ce que ce carnet observe</summary>
+      <p>Vous choisissez chaque boutique. Lors d’un clic pour ajouter au panier, payer, réserver, commander ou vous abonner, SYMBIONT retient les mesures disponibles : produit, prix, prix barré, minuteur, stock, conditions, frais et délai de livraison annoncé, avec la page source et la date. Un ajout au panier conserve l’offre affichée à ce moment. Les paramètres de suivi reconnus sont retirés de l’adresse.</p>
+      <p>Les mesures restent sur cet appareil, sans chiffrement. Aucun partage, aucune lecture des frappes, aucun achat automatique. Banque, santé, administration, navigation privée et documents sensibles sont exclus par défaut ; ces exclusions ne garantissent pas la détection de tous les contextes sensibles.</p>
+      <p>La revérification est votre choix : une seule requête sans cookies à la page déjà retenue, même en cas d’échec. Gardez le carnet ouvert pendant la lecture. Sa fermeture peut laisser le constat indéterminé. Le marchand reçoit cette requête. Aucun script ni image de sa page n’est chargé ici.</p>
+      <p>Une page dynamique ou inaccessible peut rester indéterminée. Un écart ne prouve ni intention ni infraction. Les empreintes SHA-256 portent sur l’URL, la date et les mesures de chaque observation. Les dates viennent de cet appareil ; une empreinte locale ne certifie ni l’origine ni la date du contenu.</p>
+    </details>
+    <section aria-labelledby="site-title">
+      <h2 id="site-title">Choisir une boutique</h2>
+      <p id="site-status">Lecture de l’onglet actif…</p>
+      <button id="enable-site" disabled>Autoriser cette boutique</button>
+      <p class="hint">Les notifications viennent du site. Pour SYMBIONT, acceptez l’accès aux données de cette boutique, puis vérifiez son adresse sous « Collecte active ».</p>
+      <details>
+        <summary>Gérer les boutiques autorisées</summary>
+        <p class="hint">Après autorisation, revenez sur la boutique et utilisez normalement son bouton d’engagement. Seules les mesures trouvées sont retenues.</p>
+        <p class="hint">La permission Chrome couvre cet hôte sur tous ses ports. Le registre limite la collecte à l’origine choisie : protocole, hôte et port.</p>
+        <h3>Collecte active</h3>
+        <ul id="active-shops"></ul>
+        <h3>Permissions Chrome accordées</h3>
+        <div id="site-permissions"></div>
+        <p class="hint">Retirer une boutique arrête les captures et les revérifications sur ce site. Ses pièces déjà retenues restent dans le carnet.</p>
+      </details>
+    </section>
+    <section aria-labelledby="notebook-title">
+      <div class="section-heading"><h2 id="notebook-title">Mon carnet</h2><button id="refresh-records" class="secondary">Actualiser</button></div>
+      <p id="summary" aria-live="polite"></p>
+      <div id="records"></div>
+    </section>
+    <section class="erase" aria-label="Effacement">
+      <button id="clear-records" class="secondary">Effacer le carnet</button>
+      <div id="clear-confirmation" hidden>
+        <p>Effacer toutes les promesses et les constats et arrêter la collecte ? Les fichiers déjà exportés restent sur votre appareil.</p>
+        <button id="confirm-clear">Confirmer l’effacement</button>
+        <button id="cancel-clear" class="secondary">Annuler</button>
+      </div>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+    <footer>Essai de terrain · mesures locales · aucun partage</footer>
+  </main>
+</body>
+</html>

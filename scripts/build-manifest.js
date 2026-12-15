@@ -25,7 +25,6 @@ const GECKO_ID = 'symbiont@pinfada.github.io';
 // 140 = ESR 2025 : requis pour optional_host_permissions et
 // data_collection_permissions (validés par le linter AMO)
 const GECKO_MIN_VERSION = '140.0';
-const UPDATE_URL = 'https://raw.githubusercontent.com/pinfada/SYMBIONT/main/updates.json';
 
 const rootDir = path.join(__dirname, '..');
 
@@ -62,18 +61,11 @@ function toFirefox(chromeManifest) {
     gecko: {
       id: GECKO_ID,
       strict_min_version: GECKO_MIN_VERSION,
-      update_url: UPDATE_URL,
       data_collection_permissions: {
         required: ['none']
       }
     }
   };
-
-  // offscreen.html n'est pas utilisé sur Firefox.
-  manifest.web_accessible_resources = chromeManifest.web_accessible_resources.map((entry) => ({
-    ...entry,
-    resources: entry.resources.filter((r) => r !== 'offscreen.html')
-  }));
 
   return manifest;
 }
